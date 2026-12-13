@@ -7,10 +7,12 @@ EpexPredictor als terugval) geeft de kale beursprijs voor de dagen daarna. Deze 
 - rekent de kale prijs om naar wat Zonneplan zou rekenen, met een lineaire
   verhouding die geleerd wordt uit de kwartieren waarvoor beide bekend zijn;
 - houdt bij hoe goed eerdere voorspellingen waren, per aantal dagen vooruit, en
-  maakt daar een vertrouwen van (0 = negeren, 1 = volledig meetellen);
-- dempt de voorspelde prijzen met dat vertrouwen: ze schuiven naar het gemiddelde,
-  zodat een onzekere dag weinig prijsverschil overhoudt en de planner er niet
-  "voor overmorgen" op gaat laden.
+  maakt daar twee vertrouwens van (0 = negeren, 1 = volledig meetellen): een voor het
+  daggemiddelde (is morgen duurder of goedkoper dan nu?) en een voor het patroon
+  binnen de dag (welke uren zijn duur?);
+- dempt de voorspelde prijzen met die vertrouwens: het daggemiddelde schuift naar de
+  bekende prijzen, de pieken en dalen naar het daggemiddelde. Zo houdt een onzekere
+  dag weinig prijsverschil over en gaat de planner er niet "voor overmorgen" op laden.
 
 Puur Python (geen Home Assistant-imports), zodat dit los te testen is.
 """
@@ -28,9 +30,20 @@ MAX_LEAD_DAYS = 7
 # Vertrouwen per dag vooruit zolang er nog niets gemeten is. Voorzichtig, en aflopend
 # met de horizon (de gepubliceerde fout van zulke modellen loopt op van ~1,6 naar ~2,7 ct).
 DEFAULT_TRUST = {1: 0.6, 2: 0.5, 3: 0.45, 4: 0.4, 5: 0.35, 6: 0.3, 7: 0.25}
+# Het patroon binnen een dag (uur voor uur) is veel lastiger dan het daggemiddelde: in
+# december 2026 waren de voorspelde pieken en dalen vaak te groot. Daarom voorzichtiger.
+DEFAULT_SHAPE_TRUST = {1: 0.2, 2: 0.15, 3: 0.1, 4: 0.05, 5: 0.05, 6: 0.05, 7: 0.05}
 # Hoe snel het gemeten vertrouwen de standaard vervangt: na zoveel gemeten uren telt
 # de meting voor de helft mee.
 _PRIOR_HOURS = 24.0
+# Idem voor het daggemiddelde, in dagen.
+_PRIOR_DAYS = 3.0
+# Uitschieters die niemand zag aankomen (zoals begin december 2026) tellen maar beperkt:
+# de fout per uur en per daggemiddelde wordt hierop afgekapt (€/kWh).
+HOUR_ERROR_CAP = 0.10
+LEVEL_ERROR_CAP = 0.08
+_REF_KEY = "_ref"
+_STATS_LEN = 11
 # Tariefomrekening als er nog nooit een overlap was: ongeveer Zonneplan 2026
 # (kale prijs + inkoopvergoeding + energiebelasting, plus 21% btw).
 DEFAULT_TARIFF = (1.21, 0.135, 1.0, 0.02)
@@ -252,16 +265,26 @@ def lead_days(start: datetime, today_local: datetime) -> int:
 class ForecastSkill:
     """Meet per aantal dagen vooruit hoe goed de voorspelling het prijsverloop trof.
 
-    Per voorspelling bewaren we de voorspelde Zonneplan-prijs per uur. Zodra Zonneplan
-    de echte prijs van dat uur kent, vergelijken we per dag: de fout tegenover de
-    spreiding van de echte prijzen rond hun daggemiddelde. Vertrouwen = 1 - fout/spreiding:
-    1 is perfect, 0 is niet beter dan "elk uur het daggemiddelde".
+    Per voorspelling bewaren we de voorspelde Zonneplan-prijs per uur en het gemiddelde
+    van de prijzen die op dat moment al bekend waren. Zodra Zonneplan de echte prijzen
+    van een dag kent, meten we twee dingen:
+
+    - niveau: de fout in het daggemiddelde tegenover "het wordt net zo duur als nu"
+      (het gemiddelde van de bekende prijzen). Vertrouwen = 1 - fout/die fout.
+    - patroon: per uur de fout in de afwijking van het daggemiddelde, tegenover de
+      spreiding van de echte prijzen rond hun daggemiddelde. 0 = niet beter dan
+      "elk uur het daggemiddelde".
+
+    Grote fouten worden afgekapt, zodat een onverklaarbare piekdag niet het hele
+    vertrouwen wegvaagt.
     """
 
     # uitgiftedatum -> {uur-start iso: voorspelde prijs, of [prijs, band laag, band hoog]}
     snapshots: dict[str, dict[str, Any]] = field(default_factory=dict)
     # dagen vooruit -> [som abs fout, som abs afwijking van daggemiddelde, aantal uren,
-    #                   uren binnen de 80%-band, uren met een band]
+    #                   uren binnen de 80%-band, uren met een band,
+    #                   som fout daggemiddelde, som fout "zo duur als nu", aantal dagen,
+    #                   som fout patroon, som spreiding patroon, aantal uren patroon]
     stats: dict[int, list[float]] = field(default_factory=dict)
     # al beoordeelde (uitgiftedatum, dag) paren
     scored: set[str] = field(default_factory=set)
@@ -271,8 +294,12 @@ class ForecastSkill:
         issued: datetime,
         hourly: dict[datetime, float],
         bands: dict[datetime, tuple[float, float]] | None = None,
+        reference: float | None = None,
     ) -> None:
-        """Bewaar de eerste voorspelling van een dag (latere van dezelfde dag niet)."""
+        """Bewaar de eerste voorspelling van een dag (latere van dezelfde dag niet).
+
+        `reference`: gemiddelde van de al bekende prijzen, om het niveau tegen af te zetten.
+        """
         key = issued.date().isoformat()
         if key in self.snapshots or not hourly:
             return
@@ -283,6 +310,8 @@ class ForecastSkill:
             snapshot[t.isoformat()] = (
                 [round(v, 5), round(band[0], 5), round(band[1], 5)] if band else round(v, 5)
             )
+        if reference is not None:
+            snapshot[_REF_KEY] = round(reference, 5)
         self.snapshots[key] = snapshot
         for old in sorted(self.snapshots)[: -(MAX_LEAD_DAYS + 2)]:
             del self.snapshots[old]
@@ -298,8 +327,11 @@ class ForecastSkill:
         new = 0
         for issued_key, predicted in self.snapshots.items():
             issued_day = datetime.fromisoformat(issued_key).date()
+            reference = _float_or_none(predicted.get(_REF_KEY))
             per_day: dict[Any, list[tuple[float, float, Any]]] = {}
             for iso, value in predicted.items():
+                if iso == _REF_KEY:
+                    continue
                 hour = datetime.fromisoformat(iso).astimezone(tz)
                 if hour not in actual_avg:
                     continue
@@ -317,8 +349,12 @@ class ForecastSkill:
                 spread = sum(abs(a - mean_actual) for _, a, _ in pairs)
                 banded = [(a, b) for _, a, b in pairs if b is not None]
                 inside = sum(1 for a, (lo, hi) in banded if lo - 1e-4 <= a <= hi + 1e-4)
-                acc = self.stats.setdefault(lead, [0.0] * 5)
-                acc.extend([0.0] * (5 - len(acc)))
+                acc = self.stats.setdefault(lead, [0.0] * _STATS_LEN)
+                acc.extend([0.0] * (_STATS_LEN - len(acc)))
+                mean_pred = sum(p for p, _, _ in pairs) / len(pairs)
+                shape_err = sum(
+                    min(HOUR_ERROR_CAP, abs((p - mean_pred) - (a - mean_actual))) for p, a, _ in pairs
+                )
                 # Oude metingen tellen steeds minder (ongeveer een maand geheugen).
                 decay = 0.97
                 acc[0] = acc[0] * decay + err
@@ -326,17 +362,35 @@ class ForecastSkill:
                 acc[2] = acc[2] * decay + len(pairs)
                 acc[3] = acc[3] * decay + inside
                 acc[4] = acc[4] * decay + len(banded)
+                if reference is not None:
+                    acc[5] = acc[5] * decay + min(LEVEL_ERROR_CAP, abs(mean_pred - mean_actual))
+                    acc[6] = acc[6] * decay + min(LEVEL_ERROR_CAP, abs(reference - mean_actual))
+                    acc[7] = acc[7] * decay + 1.0
+                acc[8] = acc[8] * decay + shape_err
+                acc[9] = acc[9] * decay + spread
+                acc[10] = acc[10] * decay + len(pairs)
                 self.scored.add(tag)
                 new += 1
         return new
 
     def trust(self, lead: int) -> float:
+        """Vertrouwen in het daggemiddelde (is die dag duurder of goedkoper dan nu)."""
         prior = DEFAULT_TRUST.get(lead, DEFAULT_TRUST[MAX_LEAD_DAYS])
         acc = self.stats.get(lead)
-        if not acc or acc[2] <= 0 or acc[1] <= 0:
+        if not acc or len(acc) < _STATS_LEN or acc[7] <= 0 or acc[6] <= 0:
             return prior
-        measured = max(0.0, min(1.0, 1.0 - acc[0] / acc[1]))
-        weight = acc[2] / (acc[2] + _PRIOR_HOURS)
+        measured = max(0.0, min(1.0, 1.0 - acc[5] / acc[6]))
+        weight = acc[7] / (acc[7] + _PRIOR_DAYS)
+        return round(weight * measured + (1.0 - weight) * prior, 3)
+
+    def shape_trust(self, lead: int) -> float:
+        """Vertrouwen in het patroon binnen de dag (welke uren duurder zijn)."""
+        prior = DEFAULT_SHAPE_TRUST.get(lead, DEFAULT_SHAPE_TRUST[MAX_LEAD_DAYS])
+        acc = self.stats.get(lead)
+        if not acc or len(acc) < _STATS_LEN or acc[10] <= 0 or acc[9] <= 0:
+            return prior
+        measured = max(0.0, min(1.0, 1.0 - acc[8] / acc[9]))
+        weight = acc[10] / (acc[10] + _PRIOR_HOURS)
         return round(weight * measured + (1.0 - weight) * prior, 3)
 
     def mae_ct(self, lead: int) -> float | None:
@@ -356,6 +410,7 @@ class ForecastSkill:
         return {
             str(d): {
                 "vertrouwen": self.trust(d),
+                "vertrouwen_patroon": self.shape_trust(d),
                 "fout_ct": self.mae_ct(d),
                 "binnen_band_pct": self.band_hit_pct(d),
             }
@@ -381,7 +436,7 @@ class ForecastSkill:
         if isinstance(stats, dict):
             for k, v in stats.items():
                 try:
-                    skill.stats[int(k)] = [float(x) for x in v][:5]
+                    skill.stats[int(k)] = [float(x) for x in v][:_STATS_LEN]
                 except (TypeError, ValueError):
                     continue
         scored = data.get("scored")
@@ -400,7 +455,8 @@ class ForecastBlock:
     buy_ex_tax: float
     buy_raw: float  # ongedempt, voor weergave
     lead: int
-    trust: float
+    trust: float  # vertrouwen in het daggemiddelde
+    shape_trust: float = 0.0  # vertrouwen in het patroon binnen de dag
 
 
 def hourly_buy(points: list[ForecastPoint], tariff: Tariff, tz: Any) -> dict[datetime, tuple[float, float]]:
@@ -439,21 +495,39 @@ def forecast_blocks(
     reference_price: float,
     max_days: int = MAX_LEAD_DAYS,
 ) -> list[ForecastBlock]:
-    """Uurblokken na de bekende prijzen, gedempt naar `reference_price` met het vertrouwen."""
+    """Uurblokken na de bekende prijzen, gedempt met de twee vertrouwens.
+
+    Het voorspelde daggemiddelde schuift naar `reference_price` (vertrouwen in het niveau),
+    de afwijking van elk uur van dat daggemiddelde wordt kleiner (vertrouwen in het patroon).
+    """
     tz = now.tzinfo
     limit = now + timedelta(days=max_days)
+    hourly = hourly_buy(points, tariff, tz)
+    per_date: dict[Any, list[float]] = {}
+    for hour, (buy, _ex) in hourly.items():
+        per_date.setdefault(hour.date(), []).append(buy)
+    day_mean = {d: sum(v) / len(v) for d, v in per_date.items()}
     blocks: list[ForecastBlock] = []
-    for hour, (buy, _ex) in hourly_buy(points, tariff, tz).items():
+    for hour, (buy, _ex) in hourly.items():
         end = hour + timedelta(hours=1)
         if hour < known_until or end > limit:
             continue
         lead = lead_days(hour, now)
         trust = skill.trust(lead)
-        damped = reference_price + trust * (buy - reference_price)
+        shape = skill.shape_trust(lead)
+        mean = day_mean[hour.date()]
+        damped = reference_price + trust * (mean - reference_price) + shape * (buy - mean)
         damped_ex = tariff.ex((damped - tariff.b_buy) / tariff.a_buy)
         blocks.append(
             ForecastBlock(
-                start=hour, end=end, buy=damped, buy_ex_tax=damped_ex, buy_raw=buy, lead=lead, trust=trust
+                start=hour,
+                end=end,
+                buy=damped,
+                buy_ex_tax=damped_ex,
+                buy_raw=buy,
+                lead=lead,
+                trust=trust,
+                shape_trust=shape,
             )
         )
     # Alleen een aaneengesloten reeks direct na de bekende prijzen gebruiken.

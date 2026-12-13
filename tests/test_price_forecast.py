@@ -4,6 +4,7 @@ from zoneinfo import ZoneInfo
 
 from custom_components.hems_batterij.planner import MODE_GRID_CHARGE, BatteryModel, PlanSlot, make_plan
 from custom_components.hems_batterij.price_forecast import (
+    DEFAULT_SHAPE_TRUST,
     DEFAULT_TRUST,
     ForecastPoint,
     ForecastSkill,
@@ -154,29 +155,78 @@ def test_fit_tariff_learns_vat_and_tax():
     assert fit_tariff(known[:5], points) is None
 
 
+def _real(day: datetime, hourly: list[float]) -> list[PriceSlot]:
+    return [
+        PriceSlot(day + timedelta(minutes=15 * q), day + timedelta(minutes=15 * (q + 1)), hourly[q // 4], 0)
+        for q in range(96)
+    ]
+
+
 def test_skill_measures_trust_per_lead_day():
     issued = datetime(2026, 10, 20, 7, 0, tzinfo=TZ)
     day = datetime(2026, 10, 21, 0, 0, tzinfo=TZ)
     actual = [0.20 + 0.10 * (h in range(17, 21)) for h in range(24)]
     perfect = {day + timedelta(hours=h): actual[h] for h in range(24)}
     skill = ForecastSkill()
-    skill.record(issued, perfect)
-    real = [
-        PriceSlot(day + timedelta(minutes=15 * q), day + timedelta(minutes=15 * (q + 1)), actual[q // 4], 0)
-        for q in range(96)
-    ]
+    skill.record(issued, perfect, reference=0.30)
+    real = _real(day, actual)
     assert skill.score(real, TZ) == 1
     assert skill.trust(1) > DEFAULT_TRUST[1]
+    assert skill.shape_trust(1) > DEFAULT_SHAPE_TRUST[1]
     assert skill.score(real, TZ) == 0  # niet dubbel tellen
 
     # Een voorspelling die niets van het verloop snapt, verlaagt het vertrouwen.
     bad = ForecastSkill()
     flat_wrong = {day + timedelta(hours=h): 0.45 - actual[h] for h in range(24)}
-    bad.record(issued, flat_wrong)
+    bad.record(issued, flat_wrong, reference=0.2167)
     bad.score(real, TZ)
     assert bad.trust(1) < DEFAULT_TRUST[1]
-    restored = ForecastSkill.from_dict(bad.to_dict())
+    assert bad.shape_trust(1) < DEFAULT_SHAPE_TRUST[1]
+    restored = ForecastSkill.from_dict(json.loads(json.dumps(bad.to_dict())))
     assert restored.trust(1) == bad.trust(1)
+    assert restored.shape_trust(1) == bad.shape_trust(1)
+
+
+def test_skill_trusts_level_even_when_hourly_peaks_are_off():
+    """December 2026: het daggemiddelde klopte redelijk, de uurpieken waren te groot."""
+    skill = ForecastSkill()
+    for n in range(5):
+        issued = datetime(2026, 12, 3 + n, 7, 0, tzinfo=TZ)
+        day = datetime(2026, 12, 4 + n, 0, 0, tzinfo=TZ)
+        # Echt: vlak 0,35 met een kleine avondbult; voorspeld: zelfde gemiddelde, veel grotere bult.
+        actual = [0.35 + 0.03 * (h in range(17, 21)) - 0.01 for h in range(24)]
+        predicted = {day + timedelta(hours=h): 0.36 + 0.12 * (h in range(17, 21)) - 0.04 for h in range(24)}
+        skill.record(issued, predicted, reference=0.28)
+        assert skill.score(_real(day, actual), TZ) == 1
+    # Niveau: veel beter dan "zo duur als nu" (0,28 tegenover echt ~0,35).
+    assert skill.trust(1) > 0.6
+    # Patroon: niet beter dan het daggemiddelde.
+    assert skill.shape_trust(1) < 0.1
+
+
+def test_skill_caps_unexplained_spike_day():
+    """Eén piekdag die niemand zag aankomen mag het vertrouwen niet wegvagen."""
+    skill = ForecastSkill()
+    for n in range(6):
+        issued = datetime(2026, 12, 3 + n, 7, 0, tzinfo=TZ)
+        day = datetime(2026, 12, 4 + n, 0, 0, tzinfo=TZ)
+        actual = [0.30 + 0.05 * (h in range(17, 21)) for h in range(24)]
+        if n == 0:
+            actual = [a + (0.60 if h in range(7, 10) else 0.0) for h, a in enumerate(actual)]
+        predicted = {day + timedelta(hours=h): 0.30 + 0.05 * (h in range(17, 21)) for h in range(24)}
+        skill.record(issued, predicted, reference=0.24)
+        skill.score(_real(day, actual), TZ)
+    assert skill.shape_trust(1) > 0.5
+    assert skill.trust(1) > 0.5
+
+
+def test_old_snapshot_without_reference_keeps_level_prior():
+    issued = datetime(2026, 10, 20, 7, 0, tzinfo=TZ)
+    day = datetime(2026, 10, 21, 0, 0, tzinfo=TZ)
+    skill = ForecastSkill.from_dict({"stats": {"1": [1.0, 2.0, 24.0, 0.0, 0.0]}})
+    skill.record(issued, {day + timedelta(hours=h): 0.2 for h in range(24)})
+    skill.score(_real(day, [0.2] * 24), TZ)
+    assert skill.trust(1) == DEFAULT_TRUST[1]
 
 
 def test_forecast_blocks_are_hourly_damped_and_after_known():
@@ -189,6 +239,26 @@ def test_forecast_blocks_are_hourly_damped_and_after_known():
     trust = DEFAULT_TRUST[1]
     assert abs(blocks[0].buy - (0.20 + trust * 0.10)) < 1e-9
     assert blocks[0].buy_raw == 0.30
+
+
+def test_forecast_blocks_damp_level_and_shape_separately():
+    now = datetime(2026, 12, 13, 11, 0, tzinfo=TZ)
+    known_until = datetime(2026, 12, 14, 0, 0, tzinfo=TZ)
+    # Morgen: gemiddeld 0,40, met een ochtendpiek van 0,60 (07-09 uur).
+    tomorrow = [0.60 if h in (7, 8) else 0.40 - 0.2 * 2 / 22 for h in range(24)]
+    raws = [0.30] * 4 * 13 + [r for r in tomorrow for _ in range(4)]
+    points = _quarters(now, raws)
+    skill = ForecastSkill()
+    blocks = forecast_blocks(points, Tariff(1.0, 0.0, 1.0, 0.0), skill, known_until, now, 0.30)
+    by_hour = {b.start.hour: b for b in blocks}
+    mean = sum(tomorrow) / 24
+    level, shape = DEFAULT_TRUST[1], DEFAULT_SHAPE_TRUST[1]
+    expected_peak = 0.30 + level * (mean - 0.30) + shape * (0.60 - mean)
+    assert abs(by_hour[7].buy - expected_peak) < 1e-9
+    assert by_hour[7].shape_trust == shape
+    # Het daggemiddelde van de gedempte prijzen ligt op het gedempte niveau.
+    damped_mean = sum(b.buy for b in blocks if b.start.date() == known_until.date()) / 24
+    assert abs(damped_mean - (0.30 + level * (mean - 0.30))) < 1e-9
 
 
 def _battery() -> BatteryModel:

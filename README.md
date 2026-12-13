@@ -75,13 +75,19 @@ domotica, elk uur één aanroep; kale beursprijs NL met een 80%-band uit een wee
 niet, dan EpexPredictor via de ingestelde URL. De kale
 prijs wordt omgerekend naar Zonneplan met een verhouding die HEMS leert uit de uren waarvoor beide
 bekend zijn. HEMS bewaart elke dag de voorspelling en legt die later naast de echte prijzen, per
-aantal dagen vooruit. Daaruit volgt een vertrouwen (1 - fout / spreiding van de echte prijzen):
-voorspelde prijzen schuiven met dat vertrouwen naar het gemiddelde, zodat een onzekere dag weinig
-prijsverschil overhoudt. De planner laadt dus alleen "voor over een paar dagen" als dat ook na
+aantal dagen vooruit. Daaruit volgen twee vertrouwens (v0.9.1): een voor het **daggemiddelde**
+(fout tegenover "het wordt net zo duur als de prijzen die nu bekend zijn") en een voor het
+**patroon** binnen de dag (fout per uur in de afwijking van het daggemiddelde, tegenover de
+spreiding van de echte prijzen). Het voorspelde daggemiddelde schuift met het eerste vertrouwen
+naar de bekende prijzen, de pieken en dalen met het tweede naar het daggemiddelde. Fouten worden
+afgekapt (10 ct per uur, 8 ct per daggemiddelde), zodat een onverklaarbare piekdag niet al het
+vertrouwen wegvaagt. Zo telt "morgen is gemiddeld duurder" mee, ook als de uurpieken onzeker zijn,
+en houdt een onzekere dag weinig prijsverschil over. De planner laadt dus alleen "voor over een paar dagen" als dat ook na
 demping, rendement, slijtage en handelsmarge nog loont. Er wordt elk kwartier opnieuw gepland;
 de voorspelling beslist alleen of er nu geladen of vastgehouden wordt. Attribuut `prijsvoorspelling`
 van *Verwachte besparing plan* toont bron, horizon, per voorspelde dag gemiddelde, laagste en
-hoogste prijs met de 80%-band, en per dag vooruit het vertrouwen, de fout en hoe vaak de echte prijs
+hoogste prijs met de 80%-band, en per dag vooruit het vertrouwen (`vertrouwen` voor het niveau,
+`vertrouwen_patroon` voor het patroon), de fout en hoe vaak de echte prijs
 binnen de band viel (`binnen_band_pct`, hoort rond 80% te liggen). De band stuurt de planner nog
 niet: eerst meten of hij klopt. Plan-stappen op voorspelde prijzen hebben `voorspeld: true`.
 Beide bronnen zijn uit te zetten in de opties.
