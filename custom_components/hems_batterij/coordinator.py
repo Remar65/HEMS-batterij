@@ -3,9 +3,9 @@
 Standaard kijkt de integratie alleen mee: dan wordt niets naar de batterijen
 gestuurd. Pas als er in de opties batterijen als "door HEMS gestuurd" staan én de
 schakelaar "HEMS stuurt" aan staat, stuurt de regellus die batterijen via
-actuator.py. De overige batterijen blijven bij HBC; hun vermogen telt dan als
-"andere regelaar" mee. De vergelijking draait in die stand om: HEMS echt tegen
-een schaduw-HBC op papier (zie shadow_hbc.py).
+actuator.py. Batterijen die HEMS niet stuurt, tellen met hun vermogen mee als
+"andere regelaar". De vergelijking draait in die stand om: HEMS echt tegen
+simpel zelfverbruik op papier (zie shadow_zelfverbruik.py).
 """
 
 from __future__ import annotations
@@ -87,10 +87,6 @@ from .const import (
     DEFAULTS,
     DOMAIN,
     FAST_LOOP_SECONDS,
-    HBC_CHARGE_TARGET_SOC_ENTITY,
-    HBC_CUTOFF_PATTERNS,
-    HBC_SELL_TARGET_SOC_ENTITY,
-    HBC_SUB_STRATEGY_ENTITY,
     JEROEN_MCP_URL,
     OPEN_METEO_URL,
     PLAN_STEP_KWH,
@@ -123,7 +119,6 @@ from .forecast import (
 )
 from .heat import HeatModel, daily_means, parse_open_meteo
 from .planner import (
-    MODE_GRID_CHARGE,
     MODE_SAFETY,
     MODE_SELF_CONSUMPTION,
     BatteryModel,
@@ -153,13 +148,11 @@ from .price_forecast import (
 from .prices import PriceSlot, parse_zonneplan_forecast, upcoming_slots
 from .pv_correction import PvHourCorrection
 from .shadow import ShadowBattery
-from .shadow_hbc import HbcTargets, hbc_counteracts, hbc_step
+from .shadow_zelfverbruik import self_consumption_step
 from .warmte_leren import HeatLearner, Readings
 from .warmteplanner import HeatHour, HouseParams, make_heat_plan, setpoint_at, summary as heat_plan_summary
 
 _LOGGER = logging.getLogger(__name__)
-
-HBC_STRATEGY_ENTITY = "input_select.house_battery_strategy"
 
 # Een opgeslagen schaduwstand die ouder is dan dit, is na een herstart niet meer
 # te vertrouwen: dan opnieuw beginnen bij de echte stand.
@@ -188,7 +181,6 @@ class HemsData:
     saving_since: datetime | None = None
     investment_eur: float = 0.0
     profile_filled_bins: int = 0
-    hbc_strategy: str | None = None
     decision_log: list[dict[str, Any]] = field(default_factory=list)
     shadow_soc_kwh: float | None = None
     shadow_cost_today_eur: float = 0.0
@@ -560,29 +552,6 @@ class HemsCoordinator(DataUpdateCoordinator[HemsData]):
                 )
             )
         return batteries
-
-    def _with_hbc_limits(self, batteries: list[BatteryState]) -> list[BatteryState]:
-        """Dezelfde batterijen, maar met de laadgrenzen die HBC ervoor gebruikt (schaduw-HBC)."""
-        result = []
-        for b in batteries:
-            low = _float_state(self._state(HBC_CUTOFF_PATTERNS["soc_min"].format(p=b.name)))
-            high = _float_state(self._state(HBC_CUTOFF_PATTERNS["soc_max"].format(p=b.name)))
-            result.append(
-                replace(
-                    b,
-                    soc_min_pct=low if low is not None and 0 <= low <= 100 else b.soc_min_pct,
-                    soc_max_pct=high if high is not None and 0 <= high <= 100 else b.soc_max_pct,
-                )
-            )
-        return result
-
-    def _hbc_targets(self) -> HbcTargets:
-        charge = _float_state(self._state(HBC_CHARGE_TARGET_SOC_ENTITY))
-        sell = _float_state(self._state(HBC_SELL_TARGET_SOC_ENTITY))
-        return HbcTargets(
-            charge_target_soc=charge if charge is not None else 100.0,
-            sell_target_soc=sell if sell is not None else 0.0,
-        )
 
     def _planned_batteries(self, batteries: list[BatteryState]) -> list[BatteryState]:
         """Waarover het plan gaat: bij sturen alleen de gestuurde batterijen, anders alle."""
@@ -986,7 +955,7 @@ class HemsCoordinator(DataUpdateCoordinator[HemsData]):
         self._plan = plan
         await self._async_heat_plan(now, slots)
         if self.control_active:
-            # Bij echt sturen volgt de schaduw HBC; daar hoort geen tweede HEMS-plan bij.
+            # Bij echt sturen doet de schaduw simpel zelfverbruik; daar hoort geen tweede HEMS-plan bij.
             self._shadow_plan = None
         else:
             # Tweede, losse plan vanaf de schaduwstand: alleen voor de besparingsvergelijking.
@@ -1126,9 +1095,9 @@ class HemsCoordinator(DataUpdateCoordinator[HemsData]):
         planned = [b for b in batteries if b.name in controlled_names] if active else batteries
         others_w = sum(b.ac_power_w or 0.0 for b in batteries if b.name not in controlled_names)
         planned_w = sum(b.ac_power_w or 0.0 for b in planned)
-        # Schaduw: bij meekijken HEMS op papier voor alle batterijen; bij sturen HBC op papier
-        # voor de gestuurde batterijen, met de grenzen die HBC zelf gebruikt.
-        shadow_basis = self._with_hbc_limits(planned) if active else batteries
+        # Schaduw: bij meekijken HEMS op papier voor alle batterijen; bij sturen simpel
+        # zelfverbruik op papier voor de gestuurde batterijen.
+        shadow_basis = planned if active else batteries
 
         dt = (now - self._last_tick).total_seconds() if self._last_tick else 0.0
         if not 0 < dt <= 60:
@@ -1148,22 +1117,6 @@ class HemsCoordinator(DataUpdateCoordinator[HemsData]):
 
         step = self._plan.step_at(now) if self._plan else None
         target = _target(step)
-        sub_state = self._state(HBC_SUB_STRATEGY_ENTITY)
-        sub = sub_state.state if sub_state else None
-        if active and target is not None and target.fixed_w is not None:
-            others = [b for b in batteries if b.name not in controlled_names]
-            if hbc_counteracts(target.mode, sub, others):
-                # Bijv. HEMS laadt M2 uit het net terwijl HBC M1 op zelfverbruik heeft:
-                # HBC zou M1 ontladen om die afname te dekken. Dan alleen zelfverbruik
-                # binnen de grenzen van het plan (bij net_laden: niet ontladen).
-                verb = "uit het net laden" if target.mode == MODE_GRID_CHARGE else "verkopen"
-                target = replace(
-                    target,
-                    mode=MODE_SELF_CONSUMPTION,
-                    fixed_w=None,
-                    reason=f"niet {verb}: HBC ({sub or 'onbekend'}) zou de andere batterij "
-                    f"ertegenin laten werken; {target.reason}",
-                )
         target = self._with_dhw_reserve(target, now)
         if self.force_charge:
             forced = force_charge_target(planned, self.force_charge_target_pct) if active else None
@@ -1211,15 +1164,15 @@ class HemsCoordinator(DataUpdateCoordinator[HemsData]):
             shadow_batteries = self.shadow.apply(shadow_basis)
             residual = (p1 + planned_w) if p1 is not None else 0.0
             per = (
-                hbc_step(sub, residual, shadow_batteries, self._hbc_targets(), self.settings)
+                self_consumption_step(residual, shadow_batteries, self.settings)
                 if p1 is not None
                 else {b.name: 0.0 for b in shadow_batteries}
             )
             self._shadow_result = ControlResult(
-                mode=f"hbc: {sub or 'onbekend'}",
+                mode=MODE_SELF_CONSUMPTION,
                 total_w=round(sum(per.values()), 0),
                 per_battery_w=per,
-                reason="schaduw-HBC volgt de actieve HBC-deelstrategie",
+                reason="schaduw: simpel zelfverbruik",
             )
         else:
             shadow_step = self._shadow_plan.step_at(now) if self._shadow_plan else None
@@ -1233,10 +1186,8 @@ class HemsCoordinator(DataUpdateCoordinator[HemsData]):
             self._shadow_previous_total = shadow_result.total_w if shadow_result.mode != MODE_SAFETY else None
             self._shadow_result = shadow_result
 
-        hbc_state = self._state(HBC_STRATEGY_ENTITY)
-        hbc = hbc_state.state if hbc_state else None
         if result.mode != self._last_mode:
-            self._add_log(now, result.mode, result.reason, hbc=hbc, total_w=result.total_w)
+            self._add_log(now, result.mode, result.reason, total_w=result.total_w)
             self._last_mode = result.mode
 
         model = self._battery_model(planned)
@@ -1261,7 +1212,6 @@ class HemsCoordinator(DataUpdateCoordinator[HemsData]):
         data.saving_since = self._saving_since
         data.investment_eur = float(self._conf(CONF_INVESTMENT_EUR))
         data.profile_filled_bins = self.profile.filled_bins
-        data.hbc_strategy = hbc
         data.decision_log = list(self._log)
         data.shadow_soc_kwh = self.shadow.total_kwh
         data.shadow_result = self._shadow_result
@@ -1320,7 +1270,7 @@ class HemsCoordinator(DataUpdateCoordinator[HemsData]):
         else:
             await self._async_stop_controlled(now, "schakelaar uit of geen gestuurde batterijen meer")
             self._actuators.clear()
-        # De schaduw wisselt van betekenis (HEMS op papier <-> HBC op papier).
+        # De schaduw wisselt van betekenis (HEMS op papier <-> zelfverbruik op papier).
         self.shadow = ShadowBattery()
         self._shadow_result = None
         self._shadow_previous_total = None
@@ -1340,7 +1290,7 @@ class HemsCoordinator(DataUpdateCoordinator[HemsData]):
         """Huisverbruik per kwartier leren, en netkosten met en zonder batterij optellen.
 
         shadow_grid_w is de netmeting als de schaduw aan het stuur had gezeten: bij
-        meekijken HEMS op papier, bij sturen HBC op papier. hems_is_real zegt welke van
+        meekijken HEMS op papier, bij sturen simpel zelfverbruik op papier. hems_is_real zegt welke van
         de twee (echt of schaduw) de HEMS-kant van de vergelijking is.
         """
         dt = (now - self._last_tick).total_seconds() if self._last_tick else 0.0

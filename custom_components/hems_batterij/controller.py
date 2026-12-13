@@ -103,7 +103,7 @@ def desired_total_w(
 ) -> float:
     """Gewenst totaalvermogen van alle door HEMS gestuurde batterijen samen.
 
-    other_battery_w is het vermogen van batterijen die iemand anders regelt (HBC),
+    other_battery_w is het vermogen van batterijen die HEMS niet zelf regelt,
     + = ontladen. Die regelen op dezelfde P1-meting. Om niet tegen elkaar in te
     werken pakt HEMS dan maar een deel van de afwijking op, en gaat het nooit laden
     terwijl de ander ontlaadt (of andersom): dat zou alleen rendement kosten.
@@ -307,7 +307,7 @@ def control_step(
     """Eén doorloop van de snelle regellus.
 
     `batteries` zijn de batterijen waarover HEMS beslist; other_battery_w is het
-    vermogen van de overige (door HBC geregelde) batterijen, zie desired_total_w.
+    vermogen van de overige (niet door HEMS geregelde) batterijen, zie desired_total_w.
     """
     reasons = safety_reasons(batteries, p1_available=p1_w is not None, plan_available=target is not None)
     usable = [b for b in batteries if b.usable]
@@ -322,7 +322,7 @@ def control_step(
             safety_reasons=reasons,
         )
     if target is None:
-        # Geen plan: terugvallen op gewoon zelfverbruik, zoals HBC zonder prijzen zou doen.
+        # Geen plan: terugvallen op gewoon zelfverbruik, zoals een gewone zelfverbruik-regeling.
         target = ControlTarget(
             mode=MODE_SELF_CONSUMPTION,
             max_charge_w=sum(b.max_charge_w for b in usable),

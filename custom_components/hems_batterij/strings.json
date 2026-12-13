@@ -74,10 +74,10 @@
         "name": "Proposed power {batterij}"
       },
       "werkelijk_vermogen": {
-        "name": "Actual power (HBC)"
+        "name": "Actual battery power"
       },
       "afwijking_hbc": {
-        "name": "HBC deviation from proposal"
+        "name": "Deviation from proposal"
       },
       "huisverbruik": {
         "name": "House load"

@@ -74,10 +74,10 @@
         "name": "Voorgesteld vermogen {batterij}"
       },
       "werkelijk_vermogen": {
-        "name": "Werkelijk vermogen (HBC)"
+        "name": "Werkelijk batterijvermogen"
       },
       "afwijking_hbc": {
-        "name": "Afwijking HBC t.o.v. voorstel"
+        "name": "Afwijking t.o.v. voorstel"
       },
       "huisverbruik": {
         "name": "Huisverbruik"

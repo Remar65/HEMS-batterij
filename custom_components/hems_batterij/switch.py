@@ -2,7 +2,7 @@
 
 Staat standaard uit. Aan betekent: de batterijen die in de opties als "door HEMS
 gestuurd" staan, volgen HEMS. Uit zetten zet die batterijen meteen stil, zodat
-HBC (of een terugval-automatisering) ze weer kan overnemen. De stand blijft
+een handmatige knop of terugval-automatisering ze kan overnemen. De stand blijft
 bewaard over een herstart heen.
 """
 

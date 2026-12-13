@@ -134,7 +134,7 @@ DEFAULTS = {
     CONF_HEAT_PLAN_WIND: "input_number.vloerbuffer_windfactor",
     CONF_PRICE_FORECAST_URL: "https://epexpredictor.batzill.com/prices_short?region=NL&unit=EUR_PER_KWH&hours=168",
     # Batterijen die HEMS zelf aanstuurt (leeg = alleen meekijken). Marco, 17 okt 2026:
-    # eerst alleen de M2; de M1 blijft bij HBC.
+    # bijvoorbeeld eerst alleen de M2.
     CONF_CONTROLLED: [],
 }
 
@@ -166,16 +166,6 @@ CONTROL_DISCHARGE = "discharge"
 CONTROL_MIN_W = 50.0  # kleiner vermogen: batterij stilzetten
 CONTROL_WRITE_DELTA_W = 50.0  # vermogen pas opnieuw sturen bij zoveel verschil
 CONTROL_RESEND_SECONDS = 15.0  # zelfde waarde niet vaker opnieuw sturen dan dit
-
-# HBC: de actieve deelstrategie en de grenzen die HBC per batterij gebruikt. Daarmee
-# speelt de schaduw-HBC na wat HBC met een door HEMS gestuurde batterij had gedaan.
-HBC_SUB_STRATEGY_ENTITY = "input_text.house_battery_strategy_active_sub_strategy"
-HBC_CHARGE_TARGET_SOC_ENTITY = "input_number.house_battery_strategy_charge_target_soc"
-HBC_SELL_TARGET_SOC_ENTITY = "input_number.house_battery_strategy_sell_target_soc"
-HBC_CUTOFF_PATTERNS = {
-    "soc_min": "input_number.{p}_discharging_cutoff_capacity",
-    "soc_max": "input_number.{p}_charging_cutoff_capacity",
-}
 
 # ESPHome stuurt alleen wijzigingen door: een stilstaande batterij meldt geen nieuw
 # AC-vermogen. Daarom telt een batterij als actueel zolang één van deze sensoren recent
