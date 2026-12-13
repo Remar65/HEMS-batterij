@@ -18,7 +18,7 @@ from custom_components.hems_batterij.planner import (
     Plan,
     PlanStep,
 )
-from custom_components.hems_batterij.shadow_hbc import HbcTargets, hbc_counteracts, hbc_total_w
+from custom_components.hems_batterij.shadow_zelfverbruik import self_consumption_total_w
 
 from .test_controller import bat
 from .test_init import _set_states
@@ -58,20 +58,13 @@ def test_never_works_against_other_battery() -> None:
     assert control_step(SELF, 200, [bat("m2", 50)], None, SETTINGS, other_battery_w=10).total_w == 200
 
 
-# ---------------------------------------------------------------- schaduw-HBC
-def test_shadow_hbc_follows_sub_strategy() -> None:
+# ------------------------------------------------------- schaduw-zelfverbruik
+def test_shadow_self_consumption() -> None:
     b = [bat("m2", 50)]
-    targets = HbcTargets(charge_target_soc=90, sell_target_soc=80)
-    assert hbc_total_w("Self-consumption", 600, b, targets) == 600
-    assert hbc_total_w("Self-consumption", -3000, b, targets) == -2500
-    assert hbc_total_w("Charge", 300, b, targets) == -2500
-    assert hbc_total_w("Charge", 300, [bat("m2", 95)], targets) == 0
-    assert hbc_total_w("Sell", -400, [bat("m2", 90)], targets) == 2500
-    assert hbc_total_w("Sell", -400, b, targets) == 0  # onder verkoopdoel: alleen nul-import
-    assert hbc_total_w("Charge PV", 500, b, targets) == 0
-    assert hbc_total_w("Charge PV", -500, b, targets) == -500
-    assert hbc_total_w("Standby / peak shave", 800, b, targets) == 0
-    assert hbc_total_w(None, 400, b, targets) == 400
+    assert self_consumption_total_w(600, b) == 600
+    assert self_consumption_total_w(-3000, b) == -2500
+    assert self_consumption_total_w(3000, b) == 2500
+    assert self_consumption_total_w(400, [bat("m2", 10)]) == 0  # leeg: niets te leveren
 
 
 # ------------------------------------------------------------ in Home Assistant
@@ -114,7 +107,7 @@ async def test_switch_controls_only_m2_and_stops_it_again(hass: HomeAssistant) -
         "number.marstek_m2_forcible_discharge_power",
     }
     assert coordinator.data.shadow_result is not None
-    assert coordinator.data.shadow_result.mode.startswith("hbc")
+    assert coordinator.data.shadow_result.mode == "zelfverbruik"
 
     # Uit: M2 terug op stop, zodat HBC of de terugval-automatisering hem weer kan overnemen.
     hass.states.async_set("select.marstek_m2_forcible_charge_discharge", "discharge")
@@ -146,24 +139,8 @@ async def test_unusable_battery_is_stopped(hass: HomeAssistant) -> None:
     assert await hass.config_entries.async_unload(entry.entry_id)
 
 
-def test_hbc_counteracts_fixed_orders() -> None:
-    m1 = [bat("m1", 50)]
-    # HEMS laadt uit het net terwijl HBC zelfverbruik doet: HBC ontlaadt M1 ertegenin.
-    assert hbc_counteracts(MODE_GRID_CHARGE, "Self-consumption", m1)
-    assert hbc_counteracts(MODE_GRID_CHARGE, None, m1)
-    # HBC laadt zelf ook, of M1 is leeg: geen probleem.
-    assert not hbc_counteracts(MODE_GRID_CHARGE, "Charge", m1)
-    assert not hbc_counteracts(MODE_GRID_CHARGE, "Self-consumption", [bat("m1", 10)])
-    # Verkopen terwijl HBC overschot in M1 opslaat: tegenwerken; bij nul-import niet.
-    assert hbc_counteracts(MODE_SELL, "Self-consumption", m1)
-    assert hbc_counteracts(MODE_SELL, "Charge PV", m1)
-    assert not hbc_counteracts(MODE_SELL, "Zero import", m1)
-    assert not hbc_counteracts(MODE_SELL, "Self-consumption", [bat("m1", 100)])
-    assert not hbc_counteracts(MODE_SELF_CONSUMPTION, "Self-consumption", m1)
-
-
-async def test_no_grid_charge_while_hbc_covers_it_from_m1(hass: HomeAssistant) -> None:
-    """19 okt 16:00: plan net_laden voor M2, HBC op zelfverbruik ontlaadde M1 ertegenin."""
+async def test_grid_charge_ignores_old_hbc_helpers(hass: HomeAssistant) -> None:
+    """Sinds v0.9.0 kijkt HEMS niet meer naar HBC: een achtergebleven HBC-stand blokkeert niets."""
     _set_states(hass)
     for prefix in ("marstek_m1", "marstek_m2"):
         hass.states.async_set(f"select.{prefix}_forcible_charge_discharge", "stop")
@@ -203,13 +180,9 @@ async def test_no_grid_charge_while_hbc_covers_it_from_m1(hass: HomeAssistant) -
 
     coordinator._plan = Plan(created=dt_util.now(), steps=[step])
     await coordinator._async_fast_tick(None)
-    assert coordinator.data.commands["marstek_m2"].mode != "charge"
-    assert coordinator.data.result.reason.startswith("niet uit het net laden")
-
-    # HBC laadt M1 zelf ook goedkoop: dan mag HEMS M2 wel uit het net laden.
-    hass.states.async_set("input_text.house_battery_strategy_active_sub_strategy", "Charge")
-    await coordinator._async_fast_tick(None)
     assert coordinator.data.commands["marstek_m2"].mode == "charge"
+    assert coordinator.data.shadow_result is not None
+    assert coordinator.data.shadow_result.mode == "zelfverbruik"
     assert await hass.config_entries.async_unload(entry.entry_id)
 
 

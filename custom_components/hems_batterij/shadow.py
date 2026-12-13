@@ -1,10 +1,10 @@
 """Schaduwbatterij: wat de batterijen zouden doen als HEMS ze echt aanstuurde.
 
-In de meekijkmodus stuurt HBC de echte batterijen. Zou HEMS elk kwartier met
+In de meekijkmodus stuurt iets anders de echte batterijen. Zou HEMS elk kwartier met
 de echte laadstand plannen, dan ziet het bijvoorbeeld 's avonds steeds weer een
 volle batterij en blijft het "verkopen" voorstellen, ook als die batterij in
 HEMS' eigen plan allang leeg zou zijn. Daardoor zijn voorstel en besparing niet
-eerlijk te vergelijken met HBC.
+eerlijk te vergelijken met de echte regeling.
 
 De schaduwbatterij houdt per batterij een laadstand op papier bij die alleen
 verandert door wat HEMS zelf voorstelt. Plan en regellus rekenen met die stand;

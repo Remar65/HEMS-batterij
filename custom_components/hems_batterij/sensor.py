@@ -43,10 +43,9 @@ def _mode_attrs(d: HemsData) -> dict[str, Any]:
         "meekijkmodus": not d.control_active,
         "gestuurde_batterijen": d.controlled,
         "stuurfouten": d.control_errors,
-        "vermogen_hbc_batterijen_w": _round(d.other_battery_w),
+        "vermogen_overige_batterijen_w": _round(d.other_battery_w),
         "reden": d.result.reason if d.result else None,
         "vangnet_redenen": d.result.safety_reasons if d.result else [],
-        "hbc_strategie": d.hbc_strategy,
         "beslislog": list(reversed(d.decision_log[-20:])),
     }
     if d.plan:
@@ -70,7 +69,8 @@ def _hems_cost(d: HemsData) -> float:
     return d.actual_grid_cost_today_eur if d.control_active else d.shadow_cost_today_eur
 
 
-def _hbc_cost(d: HemsData) -> float:
+def _other_cost(d: HemsData) -> float:
+    """Netkosten vandaag van de andere kant van de vergelijking (zelfverbruik of de echte stand)."""
     return d.shadow_cost_today_eur if d.control_active else d.actual_grid_cost_today_eur
 
 
@@ -181,7 +181,7 @@ SENSORS: tuple[HemsSensorDescription, ...] = (
         value_fn=lambda d: _round(d.shadow_soc_kwh, 2),
         attrs_fn=lambda d: {
             "uitleg": (
-                "laadstand als HBC de door HEMS gestuurde batterij had aangestuurd"
+                "laadstand bij simpel zelfverbruik met dezelfde batterijen"
                 if d.control_active
                 else "laadstand als HEMS de batterijen zelf had aangestuurd"
             ),
@@ -199,11 +199,13 @@ SENSORS: tuple[HemsSensorDescription, ...] = (
             round(d.baseline_cost_today_eur - _hems_cost(d), 2) if d.shadow_soc_kwh is not None else None
         ),
         attrs_fn=lambda d: {
-            "vergelijking": "HEMS echt, HBC op papier" if d.control_active else "HBC echt, HEMS op papier",
+            "vergelijking": "HEMS echt, zelfverbruik op papier"
+            if d.control_active
+            else "zonder HEMS echt, HEMS op papier",
             "netkosten_met_hems": round(_hems_cost(d), 2),
-            "netkosten_met_hbc": round(_hbc_cost(d), 2),
+            "netkosten_met_zelfverbruik": round(_other_cost(d), 2),
             "netkosten_zonder_batterij": round(d.baseline_cost_today_eur, 2),
-            "hems_beter_dan_hbc": round(_hbc_cost(d) - _hems_cost(d), 2),
+            "hems_beter_dan_zelfverbruik": round(_other_cost(d) - _hems_cost(d), 2),
             "besparing_hems_totaal": round(d.hems_saving_total_eur, 2),
             "sinds": d.shadow_since.isoformat(timespec="minutes") if d.shadow_since else None,
         },

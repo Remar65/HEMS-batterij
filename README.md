@@ -9,20 +9,17 @@ Eigen Home Assistant-integratie voor de aansturing van de twee Marstek Venus E-t
 > alleen zolang de schakelaar **HEMS stuurt** aan staat. Allebei staan standaard uit. Alleen
 > `actuator.py` roept services aan; `tests/test_no_writes.py` bewaakt dat.
 
-## Sturen (v0.3)
+## Sturen (v0.3, zonder HBC sinds v0.9)
 
-Bedoeld voor: **M2 door HEMS, M1 blijft bij HBC.**
+HEMS stuurt beide batterijen (M1 en M2) zelfstandig. Sinds v0.9.0 leest de integratie niets
+meer van HomeBatteryControl (HBC): HBC mag dus helemaal weg.
 
 - HEMS zet `select.<batterij>_forcible_charge_discharge` (stop/charge/discharge) en het
   bijbehorende `number.<batterij>_forcible_charge_power` / `_discharge_power`. Er wordt
   alleen geschreven als de batterij iets anders doet dan gevraagd.
-- **Twee regelaars op één P1-meter.** Zolang HBC de andere batterij laat werken (> 50 W),
-  pakt HEMS maar de helft van de P1-afwijking op en werkt het nooit tegen de richting van
-  die andere batterij in. Zo gaan de twee niet tegen elkaar op slingeren.
-  Vaste opdrachten uit het plan (uit het net laden, verkopen) slaat HEMS over zolang
-  HBC's actieve deelstrategie die met de andere batterij zou wegregelen, bijvoorbeeld
-  M2 uit het net laden terwijl HBC op zelfverbruik M1 ontlaadt. HEMS doet dan alleen
-  zelfverbruik binnen de grenzen van dat kwartier.
+- **Andere regelaar op dezelfde P1-meter.** Stuurt iets anders een batterij die HEMS niet
+  aanstuurt (> 50 W), dan pakt HEMS maar de helft van de P1-afwijking op en werkt het nooit
+  tegen de richting van die andere batterij in.
 - **Nu laden (knop).** Schakelaar *Nu laden* laadt de gestuurde batterijen met vol vermogen,
   ook uit het net, tot het percentage van *Nu laden tot* (standaard 100%, nooit boven de eigen
   laadgrens van een batterij). Bedoeld voor onverwacht verbruik op een duur moment. Werkt alleen
@@ -36,13 +33,10 @@ Bedoeld voor: **M2 door HEMS, M1 blijft bij HBC.**
   zetten in de opties (*Warm water uit het net als de batterij later meer opbrengt*).
 - **Stilzetten.** Schakelaar uit, integratie herladen of HA afsluiten, batterij in alarm of
   zonder verse gegevens: de gestuurde batterij gaat naar `stop`.
-- **Vergelijking blijft.** Tijdens het sturen houdt de schaduwbatterij bij wat HBC met
-  dezelfde batterij had gedaan (*schaduw-HBC*): die volgt HBC's actieve deelstrategie
-  (`input_text.house_battery_strategy_active_sub_strategy`) met HBC's eigen laadgrenzen.
-  "Besparing HEMS vandaag" toont dan HEMS echt tegenover HBC op papier.
-- **Overdracht met HBC** (een HA-automatisering, buiten deze integratie): bij aanzetten
-  `input_number.house_battery_count` naar 1 zodat HBC alleen M1 stuurt; bij uitzetten of als
-  HEMS niet meer reageert M2 op `stop` en het aantal terug naar 2.
+- **Vergelijking blijft.** Tijdens het sturen houdt de schaduwbatterij bij wat dezelfde
+  batterijen hadden gedaan met alleen simpel zelfverbruik (overschot opslaan, tekort uit de
+  batterij, nooit netladen of verkopen). "Besparing HEMS vandaag" toont dan HEMS echt tegenover
+  zelfverbruik op papier: wat het plannen bovenop gewoon zelfverbruik oplevert.
 
 ## Wat het doet
 
@@ -152,34 +146,33 @@ wél levert als grens en gaat de rest naar de andere batterij; na een half uur p
 opnieuw met de ingestelde grens.
 
 **Schaduwbatterij (meekijkmodus).** Het voorstel rekent met de echte stand van de batterijen
-(die HBC bepaalt): "wat zou HEMS nu doen met deze batterij". Daarmee is de besparing van HEMS
-niet los te meten, want de stand komt van HBC. Daarom rekent HEMS er een tweede, losse
+(die een andere regeling bepaalt): "wat zou HEMS nu doen met deze batterij". Daarmee is de besparing van HEMS
+niet los te meten, want de stand komt van die andere regeling. Daarom rekent HEMS er een tweede, losse
 berekening naast: een schaduwbatterij met een laadstand op papier die alleen verandert door
 HEMS' eigen schaduwvoorstellen (met het gemeten rendement, binnen de min/max-grenzen), met een
 eigen plan. Met die voorstellen worden de netkosten berekend die er met HEMS aan het stuur
-waren geweest, zodat de besparing van HEMS eerlijk naast die van HBC staat. De schaduw begint
+waren geweest, zodat de besparing van HEMS eerlijk naast die van de echte regeling staat. De schaduw begint
 bij de echte stand en blijft een herstart over; na meer dan 2 uur stilstand begint hij opnieuw
 bij de echte stand.
 
-**Beslislog.** Elke modus-wissel en elk nieuw plan komt met reden en de HBC-strategie van dat
-moment in het attribuut `beslislog` van de modus-sensor en in het HA-log.
+**Beslislog.** Elke modus-wissel en elk nieuw plan komt met reden in het attribuut `beslislog` van de modus-sensor en in het HA-log.
 
 ## Entiteiten
 
 | Entiteit | Inhoud |
 | --- | --- |
-| Modus | huidige modus; attributen: reden, plan (komende 12 uur), beslislog, HBC-strategie |
+| Modus | huidige modus; attributen: reden, plan (komende 12 uur), beslislog |
 | Voorgesteld vermogen | totaal (+ ontladen, − laden), met verdeling per batterij |
 | Voorgesteld vermogen marstek_m1 / _m2 | wat deze integratie per batterij zou instellen |
-| Werkelijk vermogen (HBC) | wat de batterijen nu echt doen |
-| Afwijking HBC t.o.v. voorstel | werkelijk − voorstel, om naast elkaar te leggen |
+| Werkelijk batterijvermogen | wat de batterijen nu echt doen |
+| Afwijking t.o.v. voorstel | werkelijk − voorstel, om naast elkaar te leggen |
 | Huisverbruik | net + zon + batterij; attribuut: hoeveel van het profiel al geleerd is |
 | Energie in batterijen | kWh in beide samen, en verwachte stand aan het einde van het plan |
 | Verwachte besparing plan | t.o.v. geen batterij, over de bekende prijzen |
 | Netkosten vandaag | werkelijke netkosten op basis van P1 × kwartierprijs |
-| Besparing batterijen vandaag | netkosten zonder batterij − met batterij (zoals HBC nu stuurt) |
+| Besparing batterijen vandaag | netkosten zonder batterij − met batterij (zoals nu gestuurd) |
 | Energie in schaduwbatterij | laadstand als HEMS de batterijen zelf had aangestuurd; attributen: echte stand, schaduwvoorstel en -modus |
-| Besparing HEMS vandaag (schaduw) | netkosten zonder batterij − met HEMS; attributen: netkosten met HEMS en met HBC, verschil |
+| Besparing HEMS vandaag (schaduw) | netkosten zonder batterij − met HEMS; attributen: netkosten met HEMS en met zelfverbruik, verschil |
 | Terugverdientijd | aanschafprijs ÷ gemeten besparing per jaar (pas zinvol na een paar weken) |
 | Rendement (gemeten) | gewogen round-trip-rendement en gebruikte slijtage |
 | Minimale spread nu | break-even prijsverschil voor laden uit het net, in ct |
