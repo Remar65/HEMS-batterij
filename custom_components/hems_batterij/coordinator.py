@@ -775,8 +775,12 @@ class HemsCoordinator(DataUpdateCoordinator[HemsData]):
             if hour >= known_until
         }
         # jeroen.nl rekent rond 03:00 UTC; vóór 06:00 is het nog de run van gisteren.
+        upcoming = [p.buy for p in self._last_prices if p.end > now]
+        reference = sum(upcoming) / len(upcoming) if upcoming else None
         if now.hour >= 6:
-            self.forecast_skill.record(now, hourly, hourly_band(points, tariff_now, now.tzinfo))
+            self.forecast_skill.record(
+                now, hourly, hourly_band(points, tariff_now, now.tzinfo), reference=reference
+            )
         self.forecast_skill.score(self._last_prices, now.tzinfo)
         await self._store.async_save(self._storage_payload())
 
@@ -860,6 +864,7 @@ class HemsCoordinator(DataUpdateCoordinator[HemsData]):
                 "laagste_ct": round(min(b.buy_raw for b in group) * 100, 1),
                 "hoogste_ct": round(max(b.buy_raw for b in group) * 100, 1),
                 "vertrouwen": group[0].trust,
+                "vertrouwen_patroon": group[0].shape_trust,
             }
             day_bands = [bands[b.start] for b in group if b.start in bands]
             if day_bands:
