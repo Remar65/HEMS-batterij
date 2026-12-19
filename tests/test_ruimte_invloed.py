@@ -180,14 +180,49 @@ async def test_auto_switch_only_when_reliable(hass: HomeAssistant) -> None:
     ):
         await manager._async_act(now, "expanded", "active", reliable=False, stove_now=False)
         setter.assert_not_called()
-        await manager._async_act(now, "expanded", "active", reliable=True, stove_now=True)
-        setter.assert_not_called()
         await manager._async_act(now, "expanded", "active", reliable=True, stove_now=False)
         setter.assert_called_once_with(hass, "active")
         await manager._async_act(
             now + timedelta(hours=1), "active", "expanded", reliable=True, stove_now=False
         )
         assert setter.call_count == 1  # niet binnen 12 uur opnieuw
+
+
+async def test_stove_switches_to_active_and_holds(hass: HomeAssistant) -> None:
+    """Kachel aan: meteen Actief, ook zonder betrouwbaar advies; niet terug tijdens stoken."""
+    manager = RoomInfluence(hass, None)
+    manager.auto_enabled = True
+    now = dt_util.now()
+    with (
+        patch.object(vaillant_actuator, "async_set_room_influence", return_value=True) as setter,
+        patch.object(vaillant_actuator, "async_request_read", return_value=True),
+    ):
+        await manager._async_act(now, "expanded", "expanded", reliable=False, stove_now=True)
+        setter.assert_called_once_with(hass, "active")
+        # kachel brandt nog: advies Uitgebreid wordt niet uitgevoerd
+        later = now + timedelta(hours=13)
+        await manager._async_act(later, "active", "expanded", reliable=True, stove_now=True)
+        assert setter.call_count == 1
+
+
+async def test_stove_rule_needs_auto_switch(hass: HomeAssistant) -> None:
+    manager = RoomInfluence(hass, None)
+    now = dt_util.now()
+    with patch.object(vaillant_actuator, "async_set_room_influence") as setter:
+        await manager._async_act(now, "expanded", "expanded", reliable=True, stove_now=True)
+    setter.assert_not_called()
+
+
+def test_live_stove_detection() -> None:
+    manager = RoomInfluence(None, None)
+    t0 = dt_util.utcnow()
+    assert manager.stove_burning(t0, 18.0) is False
+    assert manager.stove_burning(t0 + timedelta(minutes=30), 22.0) is False
+    assert manager.stove_burning(t0 + timedelta(hours=1), 24.5) is True  # 6,5 boven minimum
+    assert manager.stove_burning(t0 + timedelta(hours=8), 33.0) is True  # boven 32
+    manager._stove_seen = t0
+    assert manager.stove_recent(t0 + timedelta(hours=2, minutes=59)) is True
+    assert manager.stove_recent(t0 + timedelta(hours=3, minutes=1)) is False
 
 
 async def test_set_rejects_other_values(hass: HomeAssistant) -> None:
