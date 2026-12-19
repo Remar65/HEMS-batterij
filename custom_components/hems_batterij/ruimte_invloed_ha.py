@@ -184,6 +184,11 @@ class RoomInfluence:
         self.data["automatisch"] = self.auto_enabled
         self.data["laatst_gezet"] = self._last_switch.isoformat() if self._last_switch else None
         self.data["kachel_nu"] = stove_now
+        if forecast is not None:
+            self.data["windchill_komend_c"] = round(
+                ri.windchill(forecast["buiten_c"], forecast["wind_kmh"]), 1
+            )
+        self.data["ondergrens_windchill_c"] = ri.FLOOR_CHILL
         self.data["berekend"] = local.isoformat(timespec="minutes")
         await self._async_act(now, current, advice, fitted.reliable, stove_now)
 

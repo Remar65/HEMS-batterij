@@ -43,6 +43,7 @@ INACTIVE = "inactive"
 SETTINGS = (INACTIVE, ACTIVE, EXPANDED)
 
 PRIOR_THRESHOLD = 8.0  # vuistregel Marco: onder ~8 °C buiten Actief
+FLOOR_CHILL = PRIOR_THRESHOLD  # onder deze gevoelstemperatuur (windchill) altijd Actief
 HYSTERESIS = 0.5  # pas wisselen als het weer de drempel zoveel voorbij is
 COLD_MARGIN = 0.3  # VRC zoveel onder setpoint = te koud
 WARM_MARGIN = 0.5  # VRC zoveel boven setpoint = te warm (en keuken boven setpoint)
@@ -90,6 +91,14 @@ class Block:
 
     def t_eff(self, wind_factor: float, sun_factor: float) -> float:
         return feels_like(self.t_out, self.wind, self.pv_kw, wind_factor, sun_factor)
+
+
+def windchill(t_out: float, wind_kmh: float) -> float:
+    """Gevoelstemperatuur (JAG/TI, zoals KNMI) bij buitentemperatuur en wind in km/h."""
+    if wind_kmh <= 4.8:
+        return t_out
+    v = wind_kmh**0.16
+    return min(t_out, 13.12 + 0.6215 * t_out - 11.37 * v + 0.3965 * t_out * v)
 
 
 def feels_like(t_out: float, wind: float, pv_kw: float, wind_factor: float, sun_factor: float) -> float:
@@ -286,6 +295,11 @@ def advise(
 ) -> tuple[str, float]:
     """Advies voor het komende weer, met hysterese rond de drempel. Geeft (stand, gevoelstemp)."""
     t_eff = feels_like(t_out, wind, pv_kw, fitted.wind_factor, fitted.sun_factor)
+    # Ondergrens (Marco 19-12): gevoelstemperatuur (windchill) onder 8 °C = altijd Actief,
+    # wat de geleerde drempel ook zegt. Wind telt zo mee, ook als er nog weinig koude data is.
+    chill = windchill(t_out, wind)
+    if chill < FLOOR_CHILL or (current == ACTIVE and chill < FLOOR_CHILL + HYSTERESIS):
+        return ACTIVE, t_eff
     if current == ACTIVE:
         return (EXPANDED if t_eff > fitted.threshold + HYSTERESIS else ACTIVE), t_eff
     if current == EXPANDED:
