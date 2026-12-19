@@ -248,3 +248,15 @@ def test_floor_lifts_only_with_cold_evidence() -> None:
     learned = ri.Fit(-2.5, 0.0, 0.0, True, 4, 30, 9, 0.0, floor=False)
     assert ri.advise("expanded", learned, 5.0, 3.0)[0] == "expanded"
     assert ri.advise("expanded", learned, -4.0, 3.0)[0] == "active"
+
+
+def test_floor_stays_when_cold_evidence_is_only_from_active() -> None:
+    rows = []
+    day = datetime(2026, 12, 1, 22, tzinfo=TZ)
+    # winderige nachten op Actief, te warm -> uitgebreid_beter, maar nooit op Uitgebreid getest
+    for n in range(5):
+        rows += _night(day + timedelta(days=n), "active", 8.0, 21.6, 21.4, stove=20, wind=30)
+    for n in range(2):
+        rows += _night(day + timedelta(days=5 + n), "expanded", 9.0, 19.4, wind=30)
+    fitted = ri.fit(_blocks(rows))
+    assert fitted.reliable and fitted.floor
