@@ -292,7 +292,13 @@ def fit(blocks: Sequence[Block]) -> Fit:
     errors, _, w, s, thr = best
     # De ondergrens vervalt pas als de meetdata laat zien dat Uitgebreid ook onder
     # FLOOR_CHILL volstond (zonder kachel), in genoeg blokken.
-    cold_ok = sum(1 for b in need_u + ok_u if b.t_eff(w, s) < FLOOR_CHILL and b.stove_share == 0)
+    # Alleen blokken die echt op Uitgebreid draaiden tellen: "uitgebreid_beter" op Actief
+    # (te warm) zegt niet dat Uitgebreid daar warm genoeg was geweest.
+    cold_ok = sum(
+        1
+        for b in need_u + ok_u
+        if b.setting == EXPANDED and b.stove_share == 0 and b.t_eff(w, s) < FLOOR_CHILL
+    )
     floor = cold_ok < FLOOR_MIN_BLOCKS
     return Fit(thr, w, s, True, len(need_a), len(need_u), len(ok_u), errors, floor)
 
