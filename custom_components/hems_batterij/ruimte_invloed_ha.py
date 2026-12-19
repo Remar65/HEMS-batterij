@@ -188,7 +188,7 @@ class RoomInfluence:
             self.data["windchill_komend_c"] = round(
                 ri.windchill(forecast["buiten_c"], forecast["wind_kmh"]), 1
             )
-        self.data["ondergrens_windchill_c"] = ri.FLOOR_CHILL
+        self.data["ondergrens_windchill_c"] = ri.FLOOR_CHILL if fitted.floor else None
         self.data["berekend"] = local.isoformat(timespec="minutes")
         await self._async_act(now, current, advice, fitted.reliable, stove_now)
 
