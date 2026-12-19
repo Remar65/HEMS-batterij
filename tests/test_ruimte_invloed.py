@@ -229,3 +229,15 @@ async def test_set_rejects_other_values(hass: HomeAssistant) -> None:
     with pytest.raises(ValueError):
         await vaillant_actuator.async_set_room_influence(hass, "inactive")
     assert await vaillant_actuator.async_request_read(hass) is False  # geen mqtt in de test
+
+
+def test_windchill_floor_forces_active() -> None:
+    low = ri.Fit(-2.5, 0.0, 0.0, True, 4, 30, 9, 0.0)
+    # 10 °C zonder wind: geleerde drempel -2,5 -> Uitgebreid
+    assert ri.advise("expanded", low, 10.0, 3.0)[0] == "expanded"
+    # 10 °C met 30 km/h: windchill ~6,6 -> Actief
+    assert round(ri.windchill(10.0, 30.0), 1) == 6.6
+    assert ri.advise("expanded", low, 10.0, 30.0)[0] == "active"
+    # hysterese: net boven de grens blijft Actief
+    assert ri.advise("active", low, 8.3, 3.0)[0] == "active"
+    assert ri.advise("active", low, 9.0, 3.0)[0] == "expanded"
