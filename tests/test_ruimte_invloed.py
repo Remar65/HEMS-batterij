@@ -260,3 +260,20 @@ def test_floor_stays_when_cold_evidence_is_only_from_active() -> None:
         rows += _night(day + timedelta(days=5 + n), "expanded", 9.0, 19.4, wind=30)
     fitted = ri.fit(_blocks(rows))
     assert fitted.reliable and fitted.floor
+
+
+def test_floor_stays_with_mixed_cold_evidence() -> None:
+    rows = []
+    day = datetime(2026, 12, 1, 22, tzinfo=TZ)
+    for n in range(4):  # Uitgebreid ok bij windchill < 8
+        rows += _night(day + timedelta(days=n), "expanded", 7.0, 20.1, wind=20)
+    for n in range(2):  # maar ook twee keer te koud
+        rows += _night(day + timedelta(days=4 + n), "expanded", 7.0, 19.4, wind=20)
+    for n in range(4):
+        rows += _night(day + timedelta(days=6 + n), "expanded", 12.0, 20.1, wind=3)
+    fitted = ri.fit(_blocks(rows))
+    assert fitted.reliable and fitted.floor
+    more = rows
+    for n in range(6):
+        more += _night(day + timedelta(days=10 + n), "expanded", 7.0, 20.1, wind=20)
+    assert not ri.fit(_blocks(more)).floor

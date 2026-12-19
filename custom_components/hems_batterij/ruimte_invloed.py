@@ -45,6 +45,7 @@ SETTINGS = (INACTIVE, ACTIVE, EXPANDED)
 PRIOR_THRESHOLD = 8.0  # vuistregel Marco: onder ~8 °C buiten Actief
 FLOOR_CHILL = PRIOR_THRESHOLD  # onder deze gevoelstemperatuur (windchill) altijd Actief ...
 FLOOR_MIN_BLOCKS = 4  # ... totdat zoveel blokken eronder laten zien dat Uitgebreid volstond
+FLOOR_MAX_BAD_SHARE_INV = 4  # en hooguit 1 op de 4 Uitgebreid-blokken eronder te koud was
 HYSTERESIS = 0.5  # pas wisselen als het weer de drempel zoveel voorbij is
 COLD_MARGIN = 0.3  # VRC zoveel onder setpoint = te koud
 WARM_MARGIN = 0.5  # VRC zoveel boven setpoint = te warm (en keuken boven setpoint)
@@ -290,16 +291,18 @@ def fit(blocks: Sequence[Block]) -> Fit:
                     best = key
     assert best is not None
     errors, _, w, s, thr = best
+
     # De ondergrens vervalt pas als de meetdata laat zien dat Uitgebreid ook onder
     # FLOOR_CHILL volstond (zonder kachel), in genoeg blokken.
     # Alleen blokken die echt op Uitgebreid draaiden tellen: "uitgebreid_beter" op Actief
     # (te warm) zegt niet dat Uitgebreid daar warm genoeg was geweest.
-    cold_ok = sum(
-        1
-        for b in need_u + ok_u
-        if b.setting == EXPANDED and b.stove_share == 0 and b.t_eff(w, s) < FLOOR_CHILL
-    )
-    floor = cold_ok < FLOOR_MIN_BLOCKS
+    # En de tegenbewijzen tellen ook: Uitgebreid-blokken onder de grens die te koud waren.
+    def below(b: Block) -> bool:
+        return b.setting == EXPANDED and b.stove_share == 0 and b.t_eff(w, s) < FLOOR_CHILL
+
+    cold_ok = sum(1 for b in need_u + ok_u if below(b))
+    cold_bad = sum(1 for b in need_a if below(b))
+    floor = cold_ok < FLOOR_MIN_BLOCKS or cold_bad * FLOOR_MAX_BAD_SHARE_INV > cold_ok
     return Fit(thr, w, s, True, len(need_a), len(need_u), len(ok_u), errors, floor)
 
 
