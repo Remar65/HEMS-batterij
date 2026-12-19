@@ -5,18 +5,30 @@ daaruit leren en kijkt met de weersverwachting van de coördinator vooruit. Wijk
 advies af van de huidige stand, dan komt er één melding in Home Assistant. Staat de
 schakelaar "Ruimte-invloed automatisch" aan (standaard uit), dan zet HEMS de stand zelf,
 maar alleen met een betrouwbaar advies, hooguit eens per 12 uur en niet tijdens het stoken.
+
+Kachelregel (wens Marco 19-12-2026): gaat de houtkachel aan, dan zet HEMS (met de schakelaar
+aan) de VRC meteen op Actief. Op Uitgebreid slaat de warmtepomp anders uit zodra de woonkamer
+warm is, en koelt de dekvloer in de rest van het huis af. HEMS kijkt daarvoor direct naar de
+kachelsensor (boven 32 °C, of 6 graden boven het minimum van de 6 uur ervoor), niet pas bij
+de uurlijkse beoordeling. Tot 3 uur na het stoken blijft het Actief; daarna geldt weer het
+gewone advies.
 """
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable
 from datetime import datetime, timedelta
 import logging
 from typing import Any
 
 from homeassistant.components import persistent_notification
-from homeassistant.core import HomeAssistant
-from homeassistant.helpers.event import async_call_later, async_track_time_change
+from homeassistant.core import Event, EventStateChangedData, HomeAssistant, callback
+from homeassistant.helpers.event import (
+    async_call_later,
+    async_track_state_change_event,
+    async_track_time_change,
+)
 from homeassistant.util import dt as dt_util
 
 from . import meetlogger, ruimte_invloed as ri, vaillant_actuator
@@ -24,6 +36,8 @@ from . import meetlogger, ruimte_invloed as ri, vaillant_actuator
 _LOGGER = logging.getLogger(__name__)
 
 SETTING_ENTITY = "sensor.heating_ebusd_basv2_hc1roomtempmodulation"
+STOVE_ENTITY = "sensor.kachel_temperatuur"
+STOVE_HISTORY = timedelta(hours=6)
 LEARN_DAYS = 45
 LOOKAHEAD_HOURS = 12
 MIN_SWITCH_INTERVAL = timedelta(hours=12)
@@ -51,11 +65,17 @@ class RoomInfluence:
         self.advice: str | None = None
         self._notified: str | None = None
         self._last_switch: datetime | None = None
+        self._stove_values: deque[tuple[datetime, float]] = deque()
+        self._stove_seen: datetime | None = None  # laatste moment dat de kachel brandde
+        self._stove_switch: datetime | None = None
         self._unsubs: list[Callable[[], None]] = []
 
     async def async_start(self) -> None:
         self._unsubs.append(async_track_time_change(self.hass, self._async_refresh, minute=2, second=40))
         self._unsubs.append(async_track_time_change(self.hass, self.async_update, minute=10, second=10))
+        self._unsubs.append(
+            async_track_state_change_event(self.hass, [STOVE_ENTITY], self._async_stove_changed)
+        )
         await self._async_refresh(dt_util.now())
         # Eerste beoordeling pas als ebusd de actuele stand heeft teruggemeld, anders volgt een
         # melding op een verouderde stand.
@@ -75,6 +95,51 @@ class RoomInfluence:
     def current_setting(self) -> str | None:
         state = self.hass.states.get(SETTING_ENTITY)
         return state.state if state is not None and state.state in ri.SETTINGS else None
+
+    def stove_burning(self, now: datetime, value: float) -> bool:
+        """Kachel aan volgens de live sensorwaarde (zelfde regels als bij het leren)."""
+        while self._stove_values and now - self._stove_values[0][0] > STOVE_HISTORY:
+            self._stove_values.popleft()
+        base = min((v for _, v in self._stove_values), default=value)
+        self._stove_values.append((now, value))
+        return value >= ri.STOVE_ABS or value - base >= ri.STOVE_RISE
+
+    def stove_recent(self, now: datetime) -> bool:
+        """Brandt de kachel, of brandde hij minder dan 3 uur geleden?"""
+        return self._stove_seen is not None and now - self._stove_seen <= ri.STOVE_AFTER
+
+    @callback
+    def _async_stove_changed(self, event: Event[EventStateChangedData]) -> None:
+        new = event.data["new_state"]
+        try:
+            value = float(new.state) if new is not None else None
+        except ValueError:
+            value = None
+        if value is None:
+            return
+        now = dt_util.utcnow()
+        if self.stove_burning(now, value):
+            self._stove_seen = now
+            self.hass.async_create_task(self.async_stove_active(now))
+
+    async def async_stove_active(self, now: datetime, current: str | None = None) -> None:
+        """Kachel brandt: met de schakelaar aan meteen naar Actief."""
+        self.data["kachel_nu"] = True
+        if current is None:
+            current = self.current_setting()
+        if not self.auto_enabled or current is None or current == ri.ACTIVE:
+            return
+        if self._stove_switch is not None and now - self._stove_switch < timedelta(minutes=30):
+            return  # net al geprobeerd; ebusd meldt de nieuwe stand nog terug
+        try:
+            if await vaillant_actuator.async_set_room_influence(self.hass, ri.ACTIVE):
+                self._stove_switch = now
+                await vaillant_actuator.async_request_read(self.hass)
+                self.data["laatst_gezet"] = now.isoformat()
+                self.data["laatst_gezet_reden"] = "kachel aan"
+                _LOGGER.info("Houtkachel aan: ruimte-invloed naar Actief")
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("Ruimte-invloed naar Actief (kachel) mislukt: %s", err)
 
     def _forecast(self, now: datetime) -> dict[str, float] | None:
         temps: dict[datetime, float] = getattr(self.coordinator, "_temps", {}) or {}
@@ -112,6 +177,9 @@ class RoomInfluence:
             advice, t_eff = ri.advise(current, fitted, forecast["buiten_c"], forecast["wind_kmh"])
         self.advice = advice
         stove_now = bool(quarters) and ri.stove_flags(quarters[-25:])[-1]
+        if stove_now:
+            self._stove_seen = max(self._stove_seen or now, now)
+        stove_now = stove_now or self.stove_recent(dt_util.as_utc(now))
         self.data = ri.summary(blocks, fitted, current, advice, t_eff, forecast)
         self.data["automatisch"] = self.auto_enabled
         self.data["laatst_gezet"] = self._last_switch.isoformat() if self._last_switch else None
@@ -122,6 +190,9 @@ class RoomInfluence:
     async def _async_act(
         self, now: datetime, current: str | None, advice: str | None, reliable: bool, stove_now: bool
     ) -> None:
+        if stove_now and self.auto_enabled and current not in (None, ri.ACTIVE):
+            await self.async_stove_active(dt_util.as_utc(now), current)
+            return
         if advice is None or current is None or advice == current:
             if advice == current and self._notified:
                 persistent_notification.async_dismiss(self.hass, NOTIFICATION_ID)
