@@ -43,7 +43,8 @@ INACTIVE = "inactive"
 SETTINGS = (INACTIVE, ACTIVE, EXPANDED)
 
 PRIOR_THRESHOLD = 8.0  # vuistregel Marco: onder ~8 °C buiten Actief
-FLOOR_CHILL = PRIOR_THRESHOLD  # onder deze gevoelstemperatuur (windchill) altijd Actief
+FLOOR_CHILL = PRIOR_THRESHOLD  # onder deze gevoelstemperatuur (windchill) altijd Actief ...
+FLOOR_MIN_BLOCKS = 4  # ... totdat zoveel blokken eronder laten zien dat Uitgebreid volstond
 HYSTERESIS = 0.5  # pas wisselen als het weer de drempel zoveel voorbij is
 COLD_MARGIN = 0.3  # VRC zoveel onder setpoint = te koud
 WARM_MARGIN = 0.5  # VRC zoveel boven setpoint = te warm (en keuken boven setpoint)
@@ -102,7 +103,8 @@ def windchill(t_out: float, wind_kmh: float) -> float:
 
 
 def feels_like(t_out: float, wind: float, pv_kw: float, wind_factor: float, sun_factor: float) -> float:
-    return t_out - wind_factor * max(0.0, wind - WIND_FREE_KMH) + sun_factor * pv_kw
+    """Gevoelstemperatuur voor het huis: windchill, plus een geleerde extra wind- en zoncorrectie."""
+    return windchill(t_out, wind) - wind_factor * max(0.0, wind - WIND_FREE_KMH) + sun_factor * pv_kw
 
 
 def _num(value: Any) -> float | None:
@@ -260,6 +262,7 @@ class Fit:
     n_expanded_better: int
     n_expanded_ok: int
     errors: float  # gewogen aantal blokken aan de verkeerde kant
+    floor: bool = True  # ondergrens FLOOR_CHILL geldt nog (te weinig koude data)
 
 
 def fit(blocks: Sequence[Block]) -> Fit:
@@ -287,7 +290,11 @@ def fit(blocks: Sequence[Block]) -> Fit:
                     best = key
     assert best is not None
     errors, _, w, s, thr = best
-    return Fit(thr, w, s, True, len(need_a), len(need_u), len(ok_u), errors)
+    # De ondergrens vervalt pas als de meetdata laat zien dat Uitgebreid ook onder
+    # FLOOR_CHILL volstond (zonder kachel), in genoeg blokken.
+    cold_ok = sum(1 for b in need_u + ok_u if b.t_eff(w, s) < FLOOR_CHILL and b.stove_share == 0)
+    floor = cold_ok < FLOOR_MIN_BLOCKS
+    return Fit(thr, w, s, True, len(need_a), len(need_u), len(ok_u), errors, floor)
 
 
 def advise(
@@ -295,11 +302,12 @@ def advise(
 ) -> tuple[str, float]:
     """Advies voor het komende weer, met hysterese rond de drempel. Geeft (stand, gevoelstemp)."""
     t_eff = feels_like(t_out, wind, pv_kw, fitted.wind_factor, fitted.sun_factor)
-    # Ondergrens (Marco 19-12): gevoelstemperatuur (windchill) onder 8 °C = altijd Actief,
-    # wat de geleerde drempel ook zegt. Wind telt zo mee, ook als er nog weinig koude data is.
-    chill = windchill(t_out, wind)
-    if chill < FLOOR_CHILL or (current == ACTIVE and chill < FLOOR_CHILL + HYSTERESIS):
-        return ACTIVE, t_eff
+    # Ondergrens (Marco 19-12): zolang de meetdata het niet weerlegt geldt onder 8 °C
+    # gevoelstemperatuur (windchill) altijd Actief. Daarna neemt de geleerde drempel het over.
+    if fitted.floor:
+        chill = windchill(t_out, wind)
+        if chill < FLOOR_CHILL or (current == ACTIVE and chill < FLOOR_CHILL + HYSTERESIS):
+            return ACTIVE, t_eff
     if current == ACTIVE:
         return (EXPANDED if t_eff > fitted.threshold + HYSTERESIS else ACTIVE), t_eff
     if current == EXPANDED:
@@ -350,6 +358,7 @@ def summary(
         "advies": NAMES.get(advice or "", advice),
         "drempel_c": fitted.threshold,
         "windfactor": fitted.wind_factor,
+        "ondergrens_actief": fitted.floor,
         "zonfactor": fitted.sun_factor,
         "betrouwbaar": fitted.reliable,
         "gevoelstemperatuur_komend_c": round(t_eff, 1) if t_eff is not None else None,

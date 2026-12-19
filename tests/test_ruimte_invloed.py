@@ -130,7 +130,7 @@ def test_fit_learns_threshold_from_blocks():
     assert len(summary["recente_blokken"]) == 10
 
 
-def test_wind_factor_found_when_wind_explains_cold():
+def test_wind_explained_by_windchill():
     rows = []
     day = datetime(2026, 11, 1, 22, tzinfo=TZ)
     # zelfde buitentemperatuur; alleen stormachtige nachten zijn op Uitgebreid te koud
@@ -139,7 +139,8 @@ def test_wind_factor_found_when_wind_explains_cold():
     for n in range(4):
         rows += _night(day + timedelta(days=3 + n), "expanded", 9.0, 20.1, wind=5)
     fitted = ri.fit(_blocks(rows))
-    assert fitted.reliable and fitted.wind_factor > 0 and fitted.errors == 0
+    # windchill verklaart de wind al: geen extra windfactor nodig, geen fouten
+    assert fitted.reliable and fitted.errors == 0
 
 
 async def test_manager_learns_from_logger_and_notifies(hass: HomeAssistant, tmp_path: Path) -> None:
@@ -241,3 +242,9 @@ def test_windchill_floor_forces_active() -> None:
     # hysterese: net boven de grens blijft Actief
     assert ri.advise("active", low, 8.3, 3.0)[0] == "active"
     assert ri.advise("active", low, 9.0, 3.0)[0] == "expanded"
+
+
+def test_floor_lifts_only_with_cold_evidence() -> None:
+    learned = ri.Fit(-2.5, 0.0, 0.0, True, 4, 30, 9, 0.0, floor=False)
+    assert ri.advise("expanded", learned, 5.0, 3.0)[0] == "expanded"
+    assert ri.advise("expanded", learned, -4.0, 3.0)[0] == "active"
