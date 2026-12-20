@@ -155,11 +155,11 @@ class PulseFilter:
     def _reversals(self) -> int:
         """Aantal keer dat het verbruik met een flinke stap van richting wisselt."""
         steps = []
-        for (_, a), (_, b) in zip(self._samples, self._samples[1:]):
+        for (_, a), (_, b) in zip(self._samples, self._samples[1:], strict=False):
             d = b - a
             if abs(d) >= self.step_w:
                 steps.append(d > 0)
-        return sum(1 for x, y in zip(steps, steps[1:]) if x != y)
+        return sum(1 for x, y in zip(steps, steps[1:], strict=False) if x != y)
 
 
 def desired_total_w(

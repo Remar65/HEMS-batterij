@@ -1,7 +1,10 @@
+from datetime import datetime, timedelta
+
 from custom_components.hems_batterij.controller import (
     BatteryState,
     ControllerSettings,
     ControlTarget,
+    PulseFilter,
     allocate,
     control_step,
     desired_total_w,
@@ -197,17 +200,12 @@ def test_excluded_load_comes_from_the_grid_but_never_charges():
 
 # --- Pulserend verbruik (inductiekoken) ---------------------------------------
 
-from datetime import datetime as _dt, timedelta as _td
-
-from custom_components.hems_batterij.controller import PulseFilter as _PulseFilter
-
-
 def _feed(values, step_s=5):
-    f = _PulseFilter()
-    t0 = _dt(2026, 12, 20, 17, 41)
+    f = PulseFilter()
+    t0 = datetime(2026, 12, 20, 17, 41)
     out = []
     for i, v in enumerate(values):
-        out.append(f.update(t0 + _td(seconds=i * step_s), v))
+        out.append(f.update(t0 + timedelta(seconds=i * step_s), v))
     return f, out
 
 
@@ -237,13 +235,6 @@ def test_pulsfilter_laat_los_na_rust():
 
 
 def test_pulsfilter_in_desired_total():
-    from custom_components.hems_batterij.controller import (
-        ControllerSettings as CS,
-        ControlTarget as CT,
-        desired_total_w as dtw,
-    )
-    from custom_components.hems_batterij.planner import MODE_SELF_CONSUMPTION as SC
-
-    target = CT(mode=SC, max_charge_w=5000, max_discharge_w=5000, reason="x")
+    target = ControlTarget(mode=MODE_SELF_CONSUMPTION, max_charge_w=5000, max_discharge_w=5000, reason="x")
     # P1 nu -900 (pit uit, batterij levert te veel): met filter blijft het basisniveau staan.
-    assert dtw(target, -900, 1500, 600, CS(smoothing=0.0), pulse_floor_w=600) == 600
+    assert desired_total_w(target, -900, 1500, 600, SETTINGS, pulse_floor_w=600) == 600
