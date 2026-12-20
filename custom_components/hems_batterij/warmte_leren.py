@@ -3,8 +3,10 @@
 Alleen meekijken: deze module stuurt niets. Ze verzamelt per uur wat de warmtepomp,
 het huis en het boilervat deden en leert daaruit:
 
-- COP per buitentemperatuur, apart voor verwarming en warm water. Warmte komt uit
-  ebusd (CurrentYieldPower), stroom van de eigen kWh-meter. De automatiseringen
+- COP per buitentemperatuur, apart voor verwarming en warm water. Warmte is wat het
+  water meekrijgt: ebusd CurrentYieldPower (alleen de warmte uit de buitenlucht) plus
+  de compressorstroom van de eigen kWh-meter terwijl de compressor verwarmt of warm
+  water maakt. Alleen de opbrengst gaf een COP die ~1 te laag was (v0.10.5). De automatiseringen
   gebruiken nu vaste formules (vloerbuffer 3,2 + 0,1 x T, warm water 2,3 + 0,05 x T).
 - Hoe het huis reageert: per uur de stijging van de woonkamer tegen de geleverde
   warmte in dat uur en de twee uren ervoor (de dekvloer warmt na), de zon en het
@@ -103,6 +105,8 @@ class HourSample:
     up1_end: float | None = None
     up2_start: float | None = None  # boven kamer 2 (slaapkamer)
     up2_end: float | None = None
+    # True: *_yield_kwh is warmte in het water (opbrengst + compressorstroom, v0.10.5).
+    water_side: bool = True
 
     def to_list(self) -> list[Any]:
         def r(x: float | None, d: int = 3) -> float | None:
@@ -133,12 +137,14 @@ class HourSample:
             r(self.up1_end, 2),
             r(self.up2_start, 2),
             r(self.up2_end, 2),
+            int(self.water_side),
         ]
 
     @classmethod
     def from_list(cls, raw: Any) -> HourSample | None:
-        # 16 velden: v0.5.0 (nog zonder ontdooien en weer); 20: v0.5.1 (nog zonder boven).
-        if not isinstance(raw, list) or len(raw) not in (16, 20, 24):
+        # 16 velden: v0.5.0 (nog zonder ontdooien en weer); 20: v0.5.1 (nog zonder boven);
+        # 24: tot v0.10.4 (warmte = alleen opbrengst); 25: v0.10.5 (warmte in het water).
+        if not isinstance(raw, list) or len(raw) not in (16, 20, 24, 25):
             return None
         try:
             start = datetime.fromisoformat(raw[0])
@@ -151,7 +157,7 @@ class HourSample:
             except (TypeError, ValueError):
                 return None
 
-        return cls(
+        sample = cls(
             start=start,
             seconds=f(raw[1]) or 0.0,
             t_out=f(raw[2]),
@@ -176,7 +182,24 @@ class HourSample:
             up1_end=f(raw[21]) if len(raw) >= 24 else None,
             up2_start=f(raw[22]) if len(raw) >= 24 else None,
             up2_end=f(raw[23]) if len(raw) >= 24 else None,
+            water_side=bool(raw[24]) if len(raw) >= 25 else False,
         )
+        if not sample.water_side:
+            sample.to_water_side()
+        return sample
+
+    def to_water_side(self) -> None:
+        """Oud uur (warmte = alleen opbrengst) omrekenen naar warmte in het water.
+
+        De compressorstroom komt ook als warmte in het water. Per uur is niet meer te
+        zien welk deel van de stroom stand-by was; dat is ~15 W en telt hier mee
+        (hooguit ~0,015 kWh per uur). Uren zonder opbrengst blijven 0.
+        """
+        if self.heat_yield_kwh > 0:
+            self.heat_yield_kwh += self.heat_elec_kwh
+        if self.dhw_yield_kwh > 0:
+            self.dhw_yield_kwh += self.dhw_elec_kwh
+        self.water_side = True
 
 
 @dataclass
@@ -251,12 +274,19 @@ class HourAccumulator:
                 s.heat_elec_kwh += r.heat_w * h / 1000.0
             if r.dhw_w is not None and r.dhw_w > 0:
                 s.dhw_elec_kwh += r.dhw_w * h / 1000.0
-            # Ontdooien kost warmte (negatieve opbrengst): gewoon meetellen.
+            # Warmte in het water = opbrengst (buitenlucht) + compressorstroom zolang de
+            # compressor verwarmt of warm water maakt. Ontdooien kost warmte (negatieve
+            # opbrengst): gewoon meetellen, zonder stroom erbij.
             if r.yield_kw is not None:
+                heat_kwh = r.yield_kw * h
+                compressor = bool(r.status and "compressor_active" in r.status)
+                elec_w = r.dhw_w if hwc else r.heat_w
+                if compressor and r.yield_kw > 0 and elec_w is not None and elec_w > 0:
+                    heat_kwh += elec_w * h / 1000.0
                 if hwc:
-                    s.dhw_yield_kwh += r.yield_kw * h
+                    s.dhw_yield_kwh += heat_kwh
                 else:
-                    s.heat_yield_kwh += r.yield_kw * h
+                    s.heat_yield_kwh += heat_kwh
             if r.pv_w is not None and r.pv_w > 0:
                 s.pv_kwh += r.pv_w * h / 1000.0
             if r.t_out is not None:
