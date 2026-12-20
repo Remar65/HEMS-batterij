@@ -44,8 +44,9 @@ def test_accumulator_splits_heating_and_hot_water_per_hour() -> None:
     assert done.start == T0
     assert abs(done.heat_elec_kwh - 0.4) < 0.01
     assert abs(done.dhw_elec_kwh - 0.6) < 0.01
-    assert abs(done.heat_yield_kwh - 1.5) < 0.01
-    assert abs(done.dhw_yield_kwh - 1.5) < 0.01
+    # warmte in het water = opbrengst 1,5 + compressorstroom
+    assert abs(done.heat_yield_kwh - 1.9) < 0.01
+    assert abs(done.dhw_yield_kwh - 2.1) < 0.01
     assert done.dhw_active and done.stove
     assert done.room_start == 20.0 and done.room_end > 20.9
     assert done.t_out == 5.0
@@ -297,3 +298,35 @@ def test_upstairs_room_is_learned() -> None:
     info = HeatLearner(samples=samples).summary({})
     assert info["boven_slaapkamer"] == "nog aan het leren"
     assert info["boven_werkkamer"]["uren"] == 149
+
+
+def test_old_samples_get_compressor_power_added() -> None:
+    from custom_components.hems_batterij.warmte_leren import HourSample
+
+    new = HourSample(start=T0, seconds=3600, heat_elec_kwh=0.5, heat_yield_kwh=2.5, dhw_elec_kwh=0.0)
+    raw = new.to_list()
+    assert len(raw) == 25
+    back = HourSample.from_list(raw)
+    assert back is not None and abs(back.heat_yield_kwh - 2.5) < 1e-9  # niet dubbel
+
+    old = raw[:24]
+    old[7] = 2.0  # opbrengst zonder stroom
+    conv = HourSample.from_list(old)
+    assert conv is not None and conv.water_side
+    assert abs(conv.heat_yield_kwh - 2.5) < 1e-9
+    assert conv.dhw_yield_kwh == 0.0  # geen opbrengst: geen stroom erbij
+
+
+def test_no_compressor_power_added_when_idle_or_deicing() -> None:
+    acc = HourAccumulator()
+    done = None
+    for i in range(721):
+        r = Readings(
+            heat_w=500.0,
+            yield_kw=-1.0 if i < 360 else 0.0,
+            status="deicing" if i < 360 else "heat_standby",
+            room=20.0,
+        )
+        done = acc.add(T0 + timedelta(seconds=5 * i), 5.0 if i else 0.0, r) or done
+    assert done is not None
+    assert abs(done.heat_yield_kwh - (-0.5)) < 0.01

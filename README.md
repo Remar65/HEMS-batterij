@@ -106,7 +106,7 @@ lijn en per dag de buitentemperatuur en verwachte kWh. Uit te zetten in de optie
 warmtepomp, het huis en het boilervat deden (ebusd-warmte, eigen kWh-meter, woonkamer, keuken,
 VRC-voeler, vat, zon, vloerbuffermodus) en leert daaruit, over de laatste 45 dagen:
 
-- de COP per buitentemperatuur, apart voor verwarming en warm water;
+- de COP per buitentemperatuur, apart voor verwarming en warm water. Warmte = ebusd-opbrengst (alleen buitenlucht) plus de compressorstroom, dus wat het water meekrijgt (sinds v0.10.5; oudere uren worden bij het laden omgerekend);
 - het huis: warmteverlies (W per graad), kWh warmte per graad kamer en welk deel van de warmte
   pas 1 tot 2 uur later in de kamer aankomt (nawarmen van de dekvloer). Uren met de houtkachel
   (VRC-voeler meer dan 1 graad warmer dan de keuken) tellen niet mee;
