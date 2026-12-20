@@ -106,6 +106,7 @@ from .controller import (
     ControlResult,
     ControlTarget,
     PowerCapLearner,
+    PulseFilter,
     control_step,
     dhw_exclusion_w,
     force_charge_target,
@@ -250,6 +251,8 @@ class HemsCoordinator(DataUpdateCoordinator[HemsData]):
         self.profile = LoadProfile(default_w=float(self._conf(CONF_DEFAULT_LOAD_W)))
         self._plan: Plan | None = None
         self._previous_total: float | None = None
+        # Pulserend verbruik (inductie) herkennen en dan een vast basisniveau leveren.
+        self.pulse_filter = PulseFilter()
         # Wat elke batterij echt kan leveren als dat minder is dan zijn ingestelde grens.
         self.power_caps = PowerCapLearner()
         self._last_commanded: dict[str, float] = {}
@@ -1143,6 +1146,9 @@ class HemsCoordinator(DataUpdateCoordinator[HemsData]):
             planned = self.power_caps.apply(planned, now)
         else:
             self._last_commanded.clear()
+        pulse_floor = self.pulse_filter.update(
+            now, (p1 + planned_w) if (p1 is not None and active) else None
+        )
         result = control_step(
             target,
             p1,
@@ -1150,6 +1156,7 @@ class HemsCoordinator(DataUpdateCoordinator[HemsData]):
             self._previous_total,
             self.settings,
             other_battery_w=others_w if active else 0.0,
+            pulse_floor_w=pulse_floor,
         )
         self._previous_total = result.total_w if result.mode != MODE_SAFETY else None
 
