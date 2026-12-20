@@ -93,6 +93,75 @@ class ControllerSettings:
     other_share: float = 0.5  # deel van de P1-afwijking dat HEMS oppakt als een ander ook regelt
 
 
+class PulseFilter:
+    """Herkent snel pulserend verbruik (inductiekoken) en geeft dan een vast basisniveau.
+
+    Een inductiepit schakelt elke paar seconden aan en uit. De regellus (elke 5 s) en
+    de batterij (een paar seconden reactietijd) lopen daar altijd achter, zodat de
+    batterij juist levert als de pit uit is: dat gaat het net op. Tijdens pulsen
+    levert (of laadt) de batterij daarom alleen het deel dat er steeds is; de pieken
+    komen uit het net.
+
+    `demand_w` is wat de gestuurde batterijen zouden moeten leveren om P1 op 0 te
+    krijgen (P1 + hun huidige vermogen), + = ontladen.
+    """
+
+    def __init__(
+        self,
+        window_s: float = 40.0,
+        step_w: float = 300.0,
+        min_reversals: int = 3,
+        hold_s: float = 60.0,
+    ) -> None:
+        self.window_s = window_s
+        self.step_w = step_w
+        self.min_reversals = min_reversals
+        self.hold_s = hold_s
+        self._samples: list[tuple[datetime, float]] = []
+        self._pulsing_until: datetime | None = None
+
+    def reset(self) -> None:
+        self._samples.clear()
+        self._pulsing_until = None
+
+    def update(self, now: datetime, demand_w: float | None) -> float | None:
+        """Voeg een meting toe; geeft het basisniveau terug als er gepulst wordt, anders None."""
+        if demand_w is None:
+            self.reset()
+            return None
+        self._samples.append((now, demand_w))
+        cutoff = now - timedelta(seconds=self.window_s)
+        self._samples = [(t, w) for t, w in self._samples if t >= cutoff]
+        if self._reversals() >= self.min_reversals:
+            self._pulsing_until = now + timedelta(seconds=self.hold_s)
+        if self._pulsing_until is None or now > self._pulsing_until:
+            self._pulsing_until = None
+            return None
+        values = sorted(w for _, w in self._samples)
+        k = len(values) // 4  # robuust: niet de uiterste meting (meettijden lopen iets uiteen)
+        low, high = values[k], values[-1 - k]
+        # Alleen het deel dat er altijd is: ontladen tot het laagste niveau,
+        # laden alleen het overschot dat er steeds is, anders niets.
+        if low >= 0:
+            return low
+        if high <= 0:
+            return high
+        return 0.0
+
+    @property
+    def active(self) -> bool:
+        return self._pulsing_until is not None
+
+    def _reversals(self) -> int:
+        """Aantal keer dat het verbruik met een flinke stap van richting wisselt."""
+        steps = []
+        for (_, a), (_, b) in zip(self._samples, self._samples[1:], strict=False):
+            d = b - a
+            if abs(d) >= self.step_w:
+                steps.append(d > 0)
+        return sum(1 for x, y in zip(steps, steps[1:], strict=False) if x != y)
+
+
 def desired_total_w(
     target: ControlTarget,
     p1_w: float,
@@ -100,6 +169,7 @@ def desired_total_w(
     previous_total_w: float | None,
     settings: ControllerSettings,
     other_battery_w: float = 0.0,
+    pulse_floor_w: float | None = None,
 ) -> float:
     """Gewenst totaalvermogen van alle door HEMS gestuurde batterijen samen.
 
@@ -122,6 +192,11 @@ def desired_total_w(
         if other_active:
             error *= settings.other_share
         raw = battery_total_w + error
+        if pulse_floor_w is not None:
+            # Pulserend verbruik: vast basisniveau, niet achter de pulsen aan.
+            raw = pulse_floor_w
+            if other_active:
+                raw = battery_total_w + (pulse_floor_w - battery_total_w) * settings.other_share
         if target.exclude_load_w > 0 and raw > 0:
             # Een grote, ongeplande vraag (warm water maken) niet uit de batterij dekken:
             # die energie is later meer waard. Nooit zoveel dat de batterij gaat laden.
@@ -303,6 +378,7 @@ def control_step(
     previous_total_w: float | None,
     settings: ControllerSettings,
     other_battery_w: float = 0.0,
+    pulse_floor_w: float | None = None,
 ) -> ControlResult:
     """Eén doorloop van de snelle regellus.
 
@@ -338,13 +414,18 @@ def control_step(
         ),
     )
     battery_total = sum(b.ac_power_w or 0.0 for b in batteries)
-    total = desired_total_w(target, p1_w, battery_total, previous_total_w, settings, other_battery_w)
+    total = desired_total_w(
+        target, p1_w, battery_total, previous_total_w, settings, other_battery_w, pulse_floor_w
+    )
     per_battery = allocate(total, batteries, settings)
+    reason = target.reason
+    if pulse_floor_w is not None and target.mode in (MODE_SELF_CONSUMPTION, MODE_HOLD):
+        reason = f"{reason}; pulserend verbruik (inductie?): vast {pulse_floor_w:.0f} W"
     return ControlResult(
         mode=target.mode,
         total_w=round(sum(per_battery.values()), 0),
         per_battery_w=per_battery,
-        reason=target.reason,
+        reason=reason,
         safety_reasons=reasons,
     )
 
@@ -355,6 +436,7 @@ __all__ = [
     "ControlTarget",
     "ControllerSettings",
     "PowerCapLearner",
+    "PulseFilter",
     "allocate",
     "control_step",
     "dhw_exclusion_w",
