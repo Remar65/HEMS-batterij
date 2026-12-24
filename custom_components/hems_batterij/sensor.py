@@ -261,6 +261,13 @@ SENSORS: tuple[HemsSensorDescription, ...] = (
         value_fn=lambda d: d.heat_plan.get("advies"),
         attrs_fn=lambda d: {k: v for k, v in d.heat_plan.items() if k != "advies"},
     ),
+    HemsSensorDescription(
+        key="warmwaterplan",
+        translation_key="warmwaterplan",
+        icon="mdi:water-boiler",
+        value_fn=lambda d: d.dhw_plan.get("advies"),
+        attrs_fn=lambda d: {k: v for k, v in d.dhw_plan.items() if k != "advies"},
+    ),
 )
 
 

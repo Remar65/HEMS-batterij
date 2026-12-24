@@ -63,6 +63,8 @@ CONF_LEARN_HUMIDITY = "learn_humidity"
 CONF_HEAT_PLAN = "heat_plan"
 CONF_HEAT_PLAN_CLIMATE = "heat_plan_climate"
 CONF_HEAT_PLAN_WIND = "heat_plan_wind_factor"
+CONF_DHW_PLAN = "dhw_plan"
+CONF_DHW_PLAN_CURRENT = "dhw_plan_current_block"
 
 DEFAULTS = {
     CONF_P1_POWER: "sensor.p1_meter_power",
@@ -132,6 +134,10 @@ DEFAULTS = {
     CONF_HEAT_PLAN: True,
     CONF_HEAT_PLAN_CLIMATE: "climate.my_home_zone_wonen_circuit_0_climate",
     CONF_HEAT_PLAN_WIND: "input_number.vloerbuffer_windfactor",
+    # Warmwaterplanner met eigen zon (Marco akkoord 24 dec 2026). Eerst alleen rekenen, naast
+    # de automatisering die het blok kiest (input_datetime hieronder) om te vergelijken.
+    CONF_DHW_PLAN: True,
+    CONF_DHW_PLAN_CURRENT: "input_datetime.warm_water_blok_start",
     CONF_PRICE_FORECAST_URL: "https://epexpredictor.batzill.com/prices_short?region=NL&unit=EUR_PER_KWH&hours=168",
     # Batterijen die HEMS zelf aanstuurt (leeg = alleen meekijken). Marco, 17 okt 2026:
     # bijvoorbeeld eerst alleen de M2.

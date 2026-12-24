@@ -163,6 +163,17 @@ bij de echte stand.
 
 **Beslislog.** Elke modus-wissel en elk nieuw plan komt met reden in het attribuut `beslislog` van de modus-sensor en in het HA-log.
 
+## Warm water op eigen zon (v0.11, alleen rekenen)
+
+Vanaf 2027 is een kWh eigen zon zelf gebruiken meer waard dan terugleveren. De
+warmwaterplanner (`warmwaterplanner.py`) kiest per dag het goedkoopste blok van 2 uur om het
+vat te laden: stroom = warmte per lading / COP (geleerd voor warm water, anders 2,3 + 0,05 x T);
+het deel dat het verwachte zon-overschot dekt kost de terugleverprijs, de rest de inkoopprijs.
+Dekt de zon minstens 80%, dan adviseert hij de zonbuffer (55 in plaats van 50 °C) en noemt hij
+de uren erna waarin het element (1500 W) loont. Sensor `sensor.hems_batterij_warmwaterplan`
+toont het advies en vergelijkt met het blok dat de automatisering koos
+(`input_datetime.warm_water_blok_start`). Er wordt nog niets gestuurd.
+
 ## Entiteiten
 
 | Entiteit | Inhoud |
