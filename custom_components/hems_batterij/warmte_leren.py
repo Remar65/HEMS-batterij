@@ -886,6 +886,13 @@ class HeatLearner:
             out["run_kwh_heat"] = sorted(full)[len(full) // 2]
         return out
 
+    def dhw_planner_inputs(self) -> dict[str, Any]:
+        """Geleerde COP voor warm water, als die er betrouwbaar is (voor de warmwaterplanner)."""
+        cop = fit_cop(self.samples, "warm_water")
+        if cop is None:
+            return {}
+        return {"cop_a": cop.a, "cop_b": cop.b}
+
     def to_dict(self) -> dict[str, Any]:
         return {"samples": [s.to_list() for s in self.samples]}
 

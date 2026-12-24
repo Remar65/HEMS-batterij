@@ -39,6 +39,8 @@ from .const import (
     CONF_CONTROLLED,
     CONF_DEFAULT_EFFICIENCY,
     CONF_DEFAULT_LOAD_W,
+    CONF_DHW_PLAN,
+    CONF_DHW_PLAN_CURRENT,
     CONF_DHW_POWER,
     CONF_DHW_RESERVE,
     CONF_FEED_IN_COST_CT,
@@ -152,6 +154,7 @@ from .shadow import ShadowBattery
 from .shadow_zelfverbruik import self_consumption_step
 from .warmte_leren import HeatLearner, Readings
 from .warmteplanner import HeatHour, HouseParams, make_heat_plan, setpoint_at, summary as heat_plan_summary
+from .warmwaterplanner import DhwHour, DhwParams, block_cost, plan_days, summary as dhw_plan_summary
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -195,6 +198,7 @@ class HemsData:
     heat_forecast: dict[str, Any] = field(default_factory=dict)
     heat_learning: dict[str, Any] = field(default_factory=dict)
     heat_plan: dict[str, Any] = field(default_factory=dict)
+    dhw_plan: dict[str, Any] = field(default_factory=dict)
     control_active: bool = False
     controlled: list[str] = field(default_factory=list)
     commands: dict[str, Command] = field(default_factory=dict)
@@ -962,6 +966,7 @@ class HemsCoordinator(DataUpdateCoordinator[HemsData]):
         )
         self._plan = plan
         await self._async_heat_plan(now, slots)
+        self._dhw_plan(now, slots)
         if self.control_active:
             # Bij echt sturen doet de schaduw simpel zelfverbruik; daar hoort geen tweede HEMS-plan bij.
             self._shadow_plan = None
@@ -1062,6 +1067,65 @@ class HemsCoordinator(DataUpdateCoordinator[HemsData]):
         info["berekend"] = now.isoformat()
         self.data.heat_plan = info
 
+    def _dhw_plan(self, now: datetime, slots: list[PlanSlot]) -> None:
+        """Warmwaterplan met eigen zon. Alleen rekenen en vergelijken, stuurt niets."""
+        if not self._conf(CONF_DHW_PLAN):
+            self.data.dhw_plan = {}
+            return
+        # Kwartieren per uur: prijzen gewogen middelen, zon en verbruik optellen.
+        by_hour: dict[datetime, list[Any]] = {}
+        for slot in slots:
+            hour = slot.start.replace(minute=0, second=0, microsecond=0)
+            secs = (slot.end - slot.start).total_seconds()
+            e = by_hour.setdefault(hour, [0.0, 0.0, 0.0, 0.0, 0.0, False])
+            e[0] += slot.buy * secs
+            e[1] += slot.sell * secs
+            e[2] += secs
+            e[3] += slot.pv_kwh
+            e[4] += slot.load_kwh
+            e[5] = e[5] or slot.forecast
+        t_now = _float_state(self._state(self._conf(CONF_LEARN_OUTDOOR)))
+        hours: list[DhwHour] = []
+        for hour in sorted(by_hour):
+            buy_s, sell_s, secs, pv, load, forecast = by_hour[hour]
+            if secs <= 0:
+                continue
+            t_out = self._hour_value(self._temps, hour)
+            if t_out is None:
+                t_out = t_now
+            if t_out is None:
+                break
+            hours.append(
+                DhwHour(
+                    start=hour,
+                    buy=buy_s / secs,
+                    sell=sell_s / secs,
+                    pv_kwh=pv,
+                    load_kwh=load,
+                    t_out=t_out,
+                    forecast=bool(forecast),
+                )
+            )
+        params = (
+            DhwParams(**self.heat_learner.dhw_planner_inputs())
+            if self._conf(CONF_HEAT_LEARNING)
+            else DhwParams()
+        )
+        tz = dt_util.get_default_time_zone()
+        plans = plan_days(hours, params, tz)
+        current = None
+        cur_state = self._state(self._conf(CONF_DHW_PLAN_CURRENT))
+        cur_start = dt_util.parse_datetime(cur_state.state) if cur_state else None
+        if cur_start is not None:
+            if cur_start.tzinfo is None:
+                cur_start = cur_start.replace(tzinfo=tz)
+            first = next((i for i, h in enumerate(hours) if h.start == cur_start.astimezone(UTC)), None)
+            if first is not None:
+                current = block_cost(hours[first : first + params.block_hours], params)
+        info = dhw_plan_summary(plans, tz, current)
+        info["berekend"] = now.isoformat()
+        self.data.dhw_plan = info
+
     @callback
     def _async_price_changed(self, event: Event) -> None:
         new_state: State | None = event.data.get("new_state")
@@ -1146,9 +1210,7 @@ class HemsCoordinator(DataUpdateCoordinator[HemsData]):
             planned = self.power_caps.apply(planned, now)
         else:
             self._last_commanded.clear()
-        pulse_floor = self.pulse_filter.update(
-            now, (p1 + planned_w) if (p1 is not None and active) else None
-        )
+        pulse_floor = self.pulse_filter.update(now, (p1 + planned_w) if (p1 is not None and active) else None)
         result = control_step(
             target,
             p1,

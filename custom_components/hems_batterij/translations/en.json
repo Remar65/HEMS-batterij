@@ -118,6 +118,9 @@
       "warmteplan": {
         "name": "Heat plan"
       },
+      "warmwaterplan": {
+        "name": "Hot water plan"
+      },
       "ruimte_invloed_advies": {
         "name": "Room influence advice"
       },
