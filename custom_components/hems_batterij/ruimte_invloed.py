@@ -185,10 +185,13 @@ def local_wind_factor(quarters: Sequence[Quarter]) -> tuple[float, int]:
 
 def localize_wind(quarters: Sequence[Quarter], factor: float) -> list[Quarter]:
     """Wind bij het huis per kwartier: WS90 waar vers, anders het weerbericht maal de factor."""
-    return [
-        replace(q, wind=q.wind_local if q.wind_local is not None else (q.wind * factor if q.wind is not None else None))
-        for q in quarters
-    ]
+    out = []
+    for q in quarters:
+        if q.wind_local is not None:
+            out.append(replace(q, wind=q.wind_local))
+        else:
+            out.append(replace(q, wind=q.wind * factor if q.wind is not None else None))
+    return out
 
 
 def stove_flags(quarters: Sequence[Quarter]) -> list[bool]:
