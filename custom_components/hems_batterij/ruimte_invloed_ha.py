@@ -151,15 +151,20 @@ class RoomInfluence:
 
     async def _async_metno_hours(self, now: datetime) -> list[tuple[float, float | None]] | None:
         """(temperatuur, wind) per uur voor de komende uren uit met.no, of None."""
-        # Direct bij de weersentiteit opvragen (alleen lezen), niet via een service-aanroep.
+        # Alleen lezen: weather.get_forecasts geeft de verwachting terug en stuurt niets aan.
+        # (v0.11.1 vroeg de entiteit direct; dat gaf in HA niets terug, dus altijd open-meteo.)
         try:
-            component = self.hass.data.get("weather")
-            entity = component.get_entity(WEATHER_ENTITY) if component is not None else None
-            forecast = await entity.async_forecast_hourly() if entity is not None else None
+            resp = await self.hass.services.async_call(  # alleen lezen
+                "weather",
+                "get_forecasts",
+                {"entity_id": WEATHER_ENTITY, "type": "hourly"},
+                blocking=True,
+                return_response=True,
+            )
         except Exception as err:  # noqa: BLE001 - terugval op open-meteo
-            _LOGGER.debug("Ruimte-invloed: met.no-verwachting niet beschikbaar: %s", err)
+            _LOGGER.warning("Ruimte-invloed: met.no-verwachting niet beschikbaar: %s", err)
             return None
-        items = [dict(f) for f in forecast or []]
+        items = ((resp or {}).get(WEATHER_ENTITY) or {}).get("forecast") or []
         start = dt_util.as_utc(now)
         end = start + timedelta(hours=LOOKAHEAD_HOURS)
         out: list[tuple[float, float | None]] = []
