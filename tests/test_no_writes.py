@@ -10,6 +10,8 @@ import re
 
 PACKAGE = Path(__file__).parent.parent / "custom_components" / "hems_batterij"
 ALLOWED = {"actuator.py", "vaillant_actuator.py"}
+# Leesaanroepen die wel mogen: ze geven alleen data terug en sturen niets aan.
+READ_ONLY_CALLS = {"ruimte_invloed_ha.py": [r'"weather",\s*"get_forecasts"']}
 FORBIDDEN = [
     r"async_call\(",
     r"call_service",
@@ -25,6 +27,11 @@ def test_no_service_calls_outside_actuator():
         if path.name in ALLOWED:
             continue
         text = path.read_text(encoding="utf-8")
+        for allowed in READ_ONLY_CALLS.get(path.name, []):
+            # precies één aanroep, en die moet de leesdienst zijn
+            assert len(re.findall(r"async_call\(", text)) == 1, path.name
+            assert re.search(r"async_call\(\s*#[^\n]*\n\s*" + allowed, text), path.name
+            text = re.sub(r"async_call\(", "", text, count=1)
         for pattern in FORBIDDEN:
             if re.search(pattern, text):
                 offenders.append(f"{path.name}: {pattern}")
