@@ -326,16 +326,14 @@ async def test_forecast_uses_metno_with_local_factor(hass: HomeAssistant) -> Non
         for h in range(1, 13)
     ]
 
-    class Entity:
-        async def async_forecast_hourly(self):
-            return hourly
+    async def get_forecasts(call):
+        return {"weather.forecast_thuis": {"forecast": hourly}}
 
-    class Component:
-        def get_entity(self, entity_id):
-            return Entity() if entity_id == "weather.forecast_thuis" else None
+    from homeassistant.core import SupportsResponse
 
-    hass.data["weather"] = Component()
+    hass.services.async_register(
+        "weather", "get_forecasts", get_forecasts, supports_response=SupportsResponse.ONLY
+    )
     manager = RoomInfluence(hass, None)
     fc = await manager._forecast(now, 0.36)
     assert fc == {"buiten_c": 10.0, "wind_kmh": 14.4, "wind_weerbericht_kmh": 40.0, "bron": "met.no"}
-    del hass.data["weather"]
