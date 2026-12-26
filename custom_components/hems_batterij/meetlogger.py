@@ -94,6 +94,11 @@ COLUMNS: tuple[Column, ...] = (
     Column("kachel_c", "sensor.kachel_temperatuur"),
     Column("debiet_lh", "sensor.hems_batterij_debiet_verwarming"),
     Column("pomp_pct", "sensor.heating_ebusd_hmu_rundatabuildingcpumppower"),
+    # WS90 op het dak (Bluetooth, sinds 25-12-2026): wind bij het huis; ws90_vers = meting is vers
+    Column("wind_ws90_kmh", "sensor.sbws_90cm_84f3_snelheid"),
+    Column("windstoten_ws90_kmh", "sensor.sbws_90cm_84f3_snelheid_2"),
+    Column("windrichting_ws90_gr", "sensor.sbws_90cm_84f3_richting"),
+    Column("ws90_vers", "binary_sensor.ws90_ontvangst", None, numeric=False),
 )
 
 HEADER: tuple[str, ...] = ("tijd", *(c.name for c in COLUMNS))

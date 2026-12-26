@@ -20,4 +20,5 @@ def test_parse_flow_rejects_garbage():
 
 
 def test_meetlogger_logs_flow_and_pump_at_the_end():
-    assert HEADER[-2:] == ("debiet_lh", "pomp_pct")
+    i = HEADER.index("debiet_lh")
+    assert HEADER[i : i + 2] == ("debiet_lh", "pomp_pct")

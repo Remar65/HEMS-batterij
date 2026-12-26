@@ -26,13 +26,19 @@ windterm plus een zonterm. De wind- en zonfactor kiest het zelf uit een klein ro
 zodat die combinatie volgt uit de metingen. Tot er genoeg blokken zijn, geldt Marco's
 vuistregel: onder 8 °C Actief.
 
+Wind bij het huis (Marco 26-12-2026): het weerbericht (met.no) geeft wind voor open veld.
+Bij Marco's beschutte plek mat de WS90 maar ~36% daarvan (57 uren, 23-26 dec, ZW-WNW).
+De windchill en de windterm rekenen daarom met de wind bij het huis: de WS90-meting waar
+die vers is, anders het weerbericht maal een windfactor. Die factor leert HEMS uit de
+kwartieren waarin beide er zijn (startwaarde 0,36), en geldt ook voor de verwachting.
+
 Puur Python (geen Home Assistant-imports), zodat dit los te testen is.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from statistics import median
 from typing import Any
@@ -62,6 +68,10 @@ WIND_FACTORS = (0.0, 0.05, 0.1, 0.2)  # °C per km/h boven 10 km/h
 SUN_FACTORS = (0.0, 1.0, 2.0, 3.0)  # °C per kW gemiddeld PV-vermogen
 WIND_FREE_KMH = 10.0
 KEEP_BLOCKS = 12  # zoveel recente blokken meegeven als onderbouwing
+LOCAL_WIND_PRIOR = 0.36  # WS90 / weerbericht, gemeten 23-26 dec 2026
+LOCAL_WIND_PRIOR_QUARTERS = 96  # de startwaarde telt als 24 uur meting
+LOCAL_WIND_MIN_FORECAST = 8.0  # km/h: bij minder wind zegt de verhouding weinig
+LOCAL_WIND_LIMITS = (0.15, 1.0)
 
 
 @dataclass(frozen=True)
@@ -75,6 +85,7 @@ class Quarter:
     wind: float | None
     pv_w: float | None
     stove_c: float | None
+    wind_local: float | None = None  # WS90 bij het huis, alleen als de meting vers is
 
 
 @dataclass(frozen=True)
@@ -134,6 +145,7 @@ def quarters_from_rows(columns: Sequence[str], rows: Iterable[Sequence[str]]) ->
         aiko, jinko = _num(get(row, "pv_aiko_w")), _num(get(row, "pv_jinko_w"))
         pv = None if aiko is None and jinko is None else abs(aiko or 0.0) + abs(jinko or 0.0)
         setting = get(row, "ruimte_invloed") or None
+        local = _num(get(row, "wind_ws90_kmh")) if get(row, "ws90_vers") == "on" else None
         out.append(
             Quarter(
                 t=t,
@@ -145,10 +157,38 @@ def quarters_from_rows(columns: Sequence[str], rows: Iterable[Sequence[str]]) ->
                 wind=_num(get(row, "wind_kmh")),
                 pv_w=pv,
                 stove_c=_num(get(row, "kachel_c")),
+                wind_local=local,
             )
         )
     out.sort(key=lambda q: q.t)
     return out
+
+
+def local_wind_factor(quarters: Sequence[Quarter]) -> tuple[float, int]:
+    """Deel van de weerbericht-wind dat bij het huis overblijft, en op hoeveel kwartieren.
+
+    Verhouding van de sommen (niet het gemiddelde van verhoudingen), met de startwaarde als
+    24 uur meting erbij, zodat een paar kwartieren de factor niet laten springen.
+    """
+    pairs = [
+        (q.wind_local, q.wind)
+        for q in quarters
+        if q.wind_local is not None and q.wind is not None and q.wind >= LOCAL_WIND_MIN_FORECAST
+    ]
+    measured = sum(m for m, _ in pairs)
+    forecast = sum(f for _, f in pairs)
+    prior_forecast = LOCAL_WIND_PRIOR_QUARTERS * 20.0  # 24 uur van gemiddeld 20 km/h
+    factor = (measured + LOCAL_WIND_PRIOR * prior_forecast) / (forecast + prior_forecast)
+    lo, hi = LOCAL_WIND_LIMITS
+    return round(min(hi, max(lo, factor)), 3), len(pairs)
+
+
+def localize_wind(quarters: Sequence[Quarter], factor: float) -> list[Quarter]:
+    """Wind bij het huis per kwartier: WS90 waar vers, anders het weerbericht maal de factor."""
+    return [
+        replace(q, wind=q.wind_local if q.wind_local is not None else (q.wind * factor if q.wind is not None else None))
+        for q in quarters
+    ]
 
 
 def stove_flags(quarters: Sequence[Quarter]) -> list[bool]:

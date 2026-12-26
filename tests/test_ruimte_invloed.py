@@ -277,3 +277,65 @@ def test_floor_stays_with_mixed_cold_evidence() -> None:
     for n in range(6):
         more += _night(day + timedelta(days=10 + n), "expanded", 7.0, 20.1, wind=20)
     assert not ri.fit(_blocks(more)).floor
+
+
+def _q(t, wind, local=None):
+    return ri.Quarter(t, "expanded", 20, 20, 20, 10, wind, 0, None, local)
+
+
+def test_local_wind_factor_starts_at_prior_and_learns() -> None:
+    t = datetime(2026, 12, 26, tzinfo=TZ)
+    factor, n = ri.local_wind_factor([_q(t, 30.0)])
+    assert (factor, n) == (ri.LOCAL_WIND_PRIOR, 0)
+    # een week lang bij het huis de helft van het weerbericht
+    week = [_q(t + timedelta(minutes=15 * i), 30.0, 15.0) for i in range(7 * 96)]
+    factor, n = ri.local_wind_factor(week)
+    assert n == 7 * 96 and 0.45 < factor < 0.5
+    # windstille kwartieren (< 8 km/h verwachting) tellen niet mee
+    assert ri.local_wind_factor([_q(t, 5.0, 5.0)])[1] == 0
+
+
+def test_localize_wind_prefers_ws90() -> None:
+    t = datetime(2026, 12, 26, tzinfo=TZ)
+    out = ri.localize_wind([_q(t, 40.0), _q(t, 40.0, 12.0), _q(t, None)], 0.36)
+    assert [q.wind for q in out] == [pytest.approx(14.4), 12.0, None]
+
+
+def test_ws90_only_counts_when_fresh() -> None:
+    cols = [*COLS, "wind_ws90_kmh", "ws90_vers"]
+    t = datetime(2026, 12, 26, tzinfo=TZ).isoformat()
+    base = [t, "expanded", "20", "20", "20", "10", "30", "0", "0", ""]
+    fresh, stale = ri.quarters_from_rows(cols, [base + ["11", "on"], base + ["11", "off"]])
+    assert fresh.wind_local == 11.0 and stale.wind_local is None
+
+
+def test_corrected_wind_lifts_floor_on_sheltered_spot() -> None:
+    """26-12: 10,8 °C met 38 km/h in het weerbericht gaf 7,2 °C windchill = Actief.
+
+    Met de wind bij het huis (0,36 x 38 = 13,7 km/h) blijft het boven de ondergrens.
+    """
+    fitted = ri.fit([])
+    assert ri.advise("expanded", fitted, 10.8, 38.0)[0] == ri.ACTIVE
+    assert ri.advise("expanded", fitted, 10.8, 38.0 * ri.LOCAL_WIND_PRIOR)[0] == ri.EXPANDED
+
+
+async def test_forecast_uses_metno_with_local_factor(hass: HomeAssistant) -> None:
+    now = dt_util.utcnow()
+    hourly = [
+        {"datetime": (now + timedelta(hours=h)).isoformat(), "temperature": 10.0, "wind_speed": 40.0}
+        for h in range(1, 13)
+    ]
+
+    class Entity:
+        async def async_forecast_hourly(self):
+            return hourly
+
+    class Component:
+        def get_entity(self, entity_id):
+            return Entity() if entity_id == "weather.forecast_thuis" else None
+
+    hass.data["weather"] = Component()
+    manager = RoomInfluence(hass, None)
+    fc = await manager._forecast(now, 0.36)
+    assert fc == {"buiten_c": 10.0, "wind_kmh": 14.4, "wind_weerbericht_kmh": 40.0, "bron": "met.no"}
+    del hass.data["weather"]
