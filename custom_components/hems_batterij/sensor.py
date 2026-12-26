@@ -25,7 +25,7 @@ from .coordinator import HemsCoordinator, HemsData
 from .planner import ALL_MODES
 
 # Hoeveel plankwartieren in de attributen (beperkt i.v.m. database-grootte).
-PLAN_ATTR_STEPS = 48
+PLAN_ATTR_STEPS = 96  # 24 uur vooruit (kwartieren)
 
 
 @dataclass(frozen=True, kw_only=True)
