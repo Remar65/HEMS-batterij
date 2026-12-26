@@ -12,6 +12,11 @@ warm is, en koelt de dekvloer in de rest van het huis af. HEMS kijkt daarvoor di
 kachelsensor (boven 32 °C, of 6 graden boven het minimum van de 6 uur ervoor), niet pas bij
 de uurlijkse beoordeling. Tot 3 uur na het stoken blijft het Actief; daarna geldt weer het
 gewone advies.
+
+Wind (Marco 26-12-2026): de verwachting komt van met.no (weather.forecast_thuis, per uur),
+met de open-meteo-verwachting van de coördinator als terugval. Die wind geldt voor open veld;
+HEMS rekent hem met een geleerde factor om naar de wind bij het huis (WS90), zie
+ruimte_invloed.py.
 """
 
 from __future__ import annotations
@@ -40,6 +45,7 @@ STOVE_ENTITY = "sensor.kachel_temperatuur"
 STOVE_HISTORY = timedelta(hours=6)
 LEARN_DAYS = 45
 LOOKAHEAD_HOURS = 12
+WEATHER_ENTITY = "weather.forecast_thuis"
 MIN_SWITCH_INTERVAL = timedelta(hours=12)
 NOTIFICATION_ID = "hems_ruimte_invloed"
 START_DELAY_SECONDS = 180
@@ -53,6 +59,8 @@ COLUMNS = [
     "pv_aiko_w",
     "pv_jinko_w",
     "kachel_c",
+    "wind_ws90_kmh",
+    "ws90_vers",
 ]
 
 
@@ -141,16 +149,61 @@ class RoomInfluence:
         except Exception as err:  # noqa: BLE001
             _LOGGER.warning("Ruimte-invloed naar Actief (kachel) mislukt: %s", err)
 
-    def _forecast(self, now: datetime) -> dict[str, float] | None:
+    async def _async_metno_hours(self, now: datetime) -> list[tuple[float, float | None]] | None:
+        """(temperatuur, wind) per uur voor de komende uren uit met.no, of None."""
+        # Direct bij de weersentiteit opvragen (alleen lezen), niet via een service-aanroep.
+        try:
+            component = self.hass.data.get("weather")
+            entity = component.get_entity(WEATHER_ENTITY) if component is not None else None
+            forecast = await entity.async_forecast_hourly() if entity is not None else None
+        except Exception as err:  # noqa: BLE001 - terugval op open-meteo
+            _LOGGER.debug("Ruimte-invloed: met.no-verwachting niet beschikbaar: %s", err)
+            return None
+        items = [dict(f) for f in forecast or []]
+        start = dt_util.as_utc(now)
+        end = start + timedelta(hours=LOOKAHEAD_HOURS)
+        out: list[tuple[float, float | None]] = []
+        for item in items:
+            when = dt_util.parse_datetime(str(item.get("datetime", "")))
+            if when is None or not start < dt_util.as_utc(when) <= end:
+                continue
+            try:
+                temp = float(item["temperature"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            try:
+                wind = float(item["wind_speed"]) if item.get("wind_speed") is not None else None
+            except (TypeError, ValueError):
+                wind = None
+            out.append((temp, wind))
+        return out if len(out) >= LOOKAHEAD_HOURS // 2 else None
+
+    def _open_meteo_hours(self, now: datetime) -> list[tuple[float, float | None]] | None:
         temps: dict[datetime, float] = getattr(self.coordinator, "_temps", {}) or {}
         winds: dict[datetime, float] = getattr(self.coordinator, "_wind", {}) or {}
         start = dt_util.as_utc(now).replace(minute=0, second=0, microsecond=0)
         hours = [start + timedelta(hours=h) for h in range(1, LOOKAHEAD_HOURS + 1)]
-        t = [temps[h] for h in hours if h in temps]
-        w = [winds[h] for h in hours if h in winds]
-        if len(t) < LOOKAHEAD_HOURS // 2:
+        out = [(temps[h], winds.get(h)) for h in hours if h in temps]
+        return out if len(out) >= LOOKAHEAD_HOURS // 2 else None
+
+    async def _forecast(self, now: datetime, wind_factor: float) -> dict[str, Any] | None:
+        """Gemiddelde temperatuur en wind bij het huis voor de komende uren."""
+        source = "met.no"
+        hours = await self._async_metno_hours(now)
+        if hours is None:
+            source = "open-meteo"
+            hours = self._open_meteo_hours(now)
+        if hours is None:
             return None
-        return {"buiten_c": round(sum(t) / len(t), 1), "wind_kmh": round(sum(w) / len(w), 1) if w else 0.0}
+        t = [h[0] for h in hours]
+        w = [h[1] for h in hours if h[1] is not None]
+        wind_open = sum(w) / len(w) if w else 0.0
+        return {
+            "buiten_c": round(sum(t) / len(t), 1),
+            "wind_kmh": round(wind_open * wind_factor, 1),
+            "wind_weerbericht_kmh": round(wind_open, 1),
+            "bron": source,
+        }
 
     async def async_update(self, now: datetime) -> None:
         local = dt_util.as_local(now)
@@ -167,10 +220,12 @@ class RoomInfluence:
             _LOGGER.warning("Ruimte-invloed: meetdata niet leesbaar: %s", err)
             return
         quarters = ri.quarters_from_rows(raw["kolommen"], raw["rijen"])
+        wind_factor, wind_quarters = ri.local_wind_factor(quarters)
+        quarters = ri.localize_wind(quarters, wind_factor)
         blocks = ri.make_blocks(quarters, local)
         fitted = ri.fit(blocks)
         current = self.current_setting()
-        forecast = self._forecast(now)
+        forecast = await self._forecast(now, wind_factor)
         advice: str | None = None
         t_eff: float | None = None
         if forecast is not None:
@@ -188,6 +243,8 @@ class RoomInfluence:
             self.data["windchill_komend_c"] = round(
                 ri.windchill(forecast["buiten_c"], forecast["wind_kmh"]), 1
             )
+        self.data["windfactor_huis"] = wind_factor
+        self.data["windfactor_huis_kwartieren"] = wind_quarters
         self.data["ondergrens_windchill_c"] = ri.FLOOR_CHILL if fitted.floor else None
         self.data["berekend"] = local.isoformat(timespec="minutes")
         await self._async_act(now, current, advice, fitted.reliable, stove_now)
