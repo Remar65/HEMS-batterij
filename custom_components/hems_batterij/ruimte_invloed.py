@@ -32,6 +32,15 @@ De windchill en de windterm rekenen daarom met de wind bij het huis: de WS90-met
 die vers is, anders het weerbericht maal een windfactor. Die factor leert HEMS uit de
 kwartieren waarin beide er zijn (startwaarde 0,36), en geldt ook voor de verwachting.
 
+Kamer en vooruitkijken (Marco 27-12-2026): op 25-12 koos HEMS om 14:10 Uitgebreid op het
+gemiddelde van de komende 12 uur (10-11 °C, wind pas daarna). Bij zacht weer zet Uitgebreid de
+warmtepomp dan helemaal stil, en de kamer zakte in 13 uur van 21,0 naar 19,9. Daarom:
+- kamerbewaking: zakt de VRC op Uitgebreid een halve graad onder het setpoint, dan Actief
+  (zonder wachttijd), en naar Uitgebreid alleen als de kamer niet al onder het setpoint zit;
+- het advies kijkt naar de koudste 3 aaneengesloten uren van de komende 12, niet het gemiddelde;
+- terug naar Actief mag na 3 uur, naar Uitgebreid pas 12 uur na de vorige wissel (ruimte_invloed_ha).
+HEMS meldt ook zelf afwijkingen van de afgelopen 24 uur (kamer te koud of te warm), zie anomalies().
+
 Puur Python (geen Home Assistant-imports), zodat dit los te testen is.
 """
 
@@ -72,6 +81,15 @@ LOCAL_WIND_PRIOR = 0.36  # WS90 / weerbericht, gemeten 23-26 dec 2026
 LOCAL_WIND_PRIOR_QUARTERS = 96  # de startwaarde telt als 24 uur meting
 LOCAL_WIND_MIN_FORECAST = 8.0  # km/h: bij minder wind zegt de verhouding weinig
 LOCAL_WIND_LIMITS = (0.15, 1.0)
+ROOM_GUARD_MARGIN = 0.5  # VRC zoveel onder setpoint op Uitgebreid: meteen Actief
+EXPANDED_ROOM_MARGIN = 0.2  # naar Uitgebreid alleen als de VRC hooguit zoveel onder setpoint is
+WORST_HOURS = 3  # koudste aaneengesloten uren van de verwachting die tellen
+SWITCH_TO_ACTIVE = timedelta(hours=3)  # minimale tijd na een wissel voor terug naar Actief
+SWITCH_TO_EXPANDED = timedelta(hours=12)  # en voor naar Uitgebreid
+ANOMALY_HOURS = 24
+ANOMALY_COLD_QUARTERS = 8  # 2 uur te koud (VRC onder setpoint - ROOM_GUARD_MARGIN)
+ANOMALY_WARM_MARGIN = 1.0
+ANOMALY_WARM_QUARTERS = 12  # 3 uur te warm, zonder kachel of zon
 
 
 @dataclass(frozen=True)
@@ -117,6 +135,30 @@ def windchill(t_out: float, wind_kmh: float) -> float:
 def feels_like(t_out: float, wind: float, pv_kw: float, wind_factor: float, sun_factor: float) -> float:
     """Gevoelstemperatuur voor het huis: windchill, plus een geleerde extra wind- en zoncorrectie."""
     return windchill(t_out, wind) - wind_factor * max(0.0, wind - WIND_FREE_KMH) + sun_factor * pv_kw
+
+
+def worst_window(
+    hours: Sequence[tuple[float, float]], wind_factor: float, sun_factor: float, n: int = WORST_HOURS
+) -> tuple[float, float]:
+    """(temperatuur, wind) van de n aaneengesloten uren met de laagste gevoelstemperatuur."""
+    if not hours:
+        raise ValueError("geen verwachting")
+    n = max(1, min(n, len(hours)))
+    best: tuple[float, float, float] | None = None
+    for i in range(len(hours) - n + 1):
+        part = hours[i : i + n]
+        t = sum(h[0] for h in part) / n
+        w = sum(h[1] for h in part) / n
+        f = feels_like(t, w, 0.0, wind_factor, sun_factor)
+        if best is None or f < best[0]:
+            best = (f, t, w)
+    assert best is not None
+    return best[1], best[2]
+
+
+def room_too_cold(room: float | None, setpoint: float | None) -> bool:
+    """Kamerbewaking: VRC een halve graad (of meer) onder het setpoint."""
+    return room is not None and setpoint is not None and room <= setpoint - ROOM_GUARD_MARGIN
 
 
 def _num(value: Any) -> float | None:
@@ -223,8 +265,8 @@ def _block_key(t: datetime) -> tuple[datetime, str]:
     return day.replace(hour=8), "dag"
 
 
-def make_blocks(quarters: Sequence[Quarter], now: datetime | None = None) -> list[Block]:
-    """Afgeronde nacht- en dagblokken beoordelen."""
+def stove_masks(quarters: Sequence[Quarter]) -> tuple[list[bool], list[bool]]:
+    """Per kwartier: brandt de kachel, en is het binnen 3 uur na het stoken?"""
     flags = stove_flags(quarters)
     stove_until: datetime | None = None
     after: list[bool] = []
@@ -232,6 +274,49 @@ def make_blocks(quarters: Sequence[Quarter], now: datetime | None = None) -> lis
         if stove:
             stove_until = q.t + STOVE_AFTER
         after.append(not stove and stove_until is not None and q.t <= stove_until)
+    return flags, after
+
+
+def anomalies(quarters: Sequence[Quarter], now: datetime) -> list[dict[str, Any]]:
+    """Afwijkingen van de afgelopen 24 uur die HEMS zelf meldt (kachel en zon tellen niet)."""
+    flags, after = stove_masks(quarters)
+    since = now - timedelta(hours=ANOMALY_HOURS)
+    cold: list[Quarter] = []
+    warm: list[Quarter] = []
+    for q, stove, post in zip(quarters, flags, after, strict=True):
+        if q.t < since or stove or post or q.vrc is None or q.setpoint is None:
+            continue
+        if room_too_cold(q.vrc, q.setpoint):
+            cold.append(q)
+        sunny = q.pv_w is not None and q.pv_w >= SUN_W
+        if not sunny and q.vrc > q.setpoint + ANOMALY_WARM_MARGIN:
+            warm.append(q)
+    out: list[dict[str, Any]] = []
+    for kind, qs, need in (
+        ("te_koud", cold, ANOMALY_COLD_QUARTERS),
+        ("te_warm", warm, ANOMALY_WARM_QUARTERS),
+    ):
+        if len(qs) < need:
+            continue
+        settings = [q.setting for q in qs if q.setting]
+        temps = [q.vrc for q in qs if q.vrc is not None]
+        out.append(
+            {
+                "soort": kind,
+                "vanaf": qs[0].t.isoformat(timespec="minutes"),
+                "tot": qs[-1].t.isoformat(timespec="minutes"),
+                "uren": len(qs) / 4,
+                "kamer_c": min(temps) if kind == "te_koud" else max(temps),
+                "setpoint_c": qs[0].setpoint,
+                "stand": NAMES.get(max(set(settings), key=settings.count), "") if settings else None,
+            }
+        )
+    return out
+
+
+def make_blocks(quarters: Sequence[Quarter], now: datetime | None = None) -> list[Block]:
+    """Afgeronde nacht- en dagblokken beoordelen."""
+    flags, after = stove_masks(quarters)
 
     groups: dict[tuple[datetime, str], list[int]] = {}
     for i, q in enumerate(quarters):
@@ -350,21 +435,42 @@ def fit(blocks: Sequence[Block]) -> Fit:
 
 
 def advise(
-    current: str | None, fitted: Fit, t_out: float, wind: float, pv_kw: float = 0.0
+    current: str | None,
+    fitted: Fit,
+    t_out: float,
+    wind: float,
+    pv_kw: float = 0.0,
+    room: float | None = None,
+    setpoint: float | None = None,
 ) -> tuple[str, float]:
-    """Advies voor het komende weer, met hysterese rond de drempel. Geeft (stand, gevoelstemp)."""
+    """Advies voor het komende weer en de kamer nu. Geeft (stand, gevoelstemp)."""
     t_eff = feels_like(t_out, wind, pv_kw, fitted.wind_factor, fitted.sun_factor)
+    if current == EXPANDED and room_too_cold(room, setpoint):
+        return ACTIVE, t_eff  # kamerbewaking gaat voor het weer
+    stand = _advise_weather(current, fitted, t_out, wind, t_eff)
+    if (
+        stand == EXPANDED
+        and current != EXPANDED
+        and room is not None
+        and setpoint is not None
+        and room < setpoint - EXPANDED_ROOM_MARGIN
+    ):
+        return ACTIVE, t_eff  # kamer zit al onder het setpoint: niet naar Uitgebreid
+    return stand, t_eff
+
+
+def _advise_weather(current: str | None, fitted: Fit, t_out: float, wind: float, t_eff: float) -> str:
     # Ondergrens (Marco 19-12): zolang de meetdata het niet weerlegt geldt onder 8 °C
     # gevoelstemperatuur (windchill) altijd Actief. Daarna neemt de geleerde drempel het over.
     if fitted.floor:
         chill = windchill(t_out, wind)
         if chill < FLOOR_CHILL or (current == ACTIVE and chill < FLOOR_CHILL + HYSTERESIS):
-            return ACTIVE, t_eff
+            return ACTIVE
     if current == ACTIVE:
-        return (EXPANDED if t_eff > fitted.threshold + HYSTERESIS else ACTIVE), t_eff
+        return EXPANDED if t_eff > fitted.threshold + HYSTERESIS else ACTIVE
     if current == EXPANDED:
-        return (ACTIVE if t_eff < fitted.threshold - HYSTERESIS else EXPANDED), t_eff
-    return (ACTIVE if t_eff < fitted.threshold else EXPANDED), t_eff
+        return ACTIVE if t_eff < fitted.threshold - HYSTERESIS else EXPANDED
+    return ACTIVE if t_eff < fitted.threshold else EXPANDED
 
 
 NAMES = {ACTIVE: "actief", EXPANDED: "uitgebreid", INACTIVE: "inactief"}

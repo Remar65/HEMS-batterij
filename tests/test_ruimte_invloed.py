@@ -186,7 +186,7 @@ async def test_auto_switch_only_when_reliable(hass: HomeAssistant) -> None:
         await manager._async_act(
             now + timedelta(hours=1), "active", "expanded", reliable=True, stove_now=False
         )
-        assert setter.call_count == 1  # niet binnen 12 uur opnieuw
+        assert setter.call_count == 1  # niet binnen 12 uur naar Uitgebreid
 
 
 async def test_stove_switches_to_active_and_holds(hass: HomeAssistant) -> None:
@@ -336,4 +336,98 @@ async def test_forecast_uses_metno_with_local_factor(hass: HomeAssistant) -> Non
     )
     manager = RoomInfluence(hass, None)
     fc = await manager._forecast(now, 0.36)
-    assert fc == {"buiten_c": 10.0, "wind_kmh": 14.4, "wind_weerbericht_kmh": 40.0, "bron": "met.no"}
+    assert fc == {
+        "buiten_c": 10.0,
+        "wind_kmh": 14.4,
+        "wind_weerbericht_kmh": 40.0,
+        "koudste_3u_buiten_c": 10.0,
+        "koudste_3u_wind_kmh": 14.4,
+        "bron": "met.no",
+    }
+
+
+def test_worst_window_takes_coldest_three_hours() -> None:
+    # 9 uur zacht en rustig, daarna 3 uur harde wind: die tellen, niet het gemiddelde
+    hours = [(10.5, 5.0)] * 9 + [(10.0, 30.0)] * 3
+    assert ri.worst_window(hours, 0.0, 0.0) == (10.0, 30.0)
+    assert ri.worst_window([(8.0, 10.0)], 0.0, 0.0) == (8.0, 10.0)
+
+
+def test_room_guard_overrules_weather() -> None:
+    fitted = ri.fit([])
+    # zacht weer zegt Uitgebreid, maar de kamer zit 0,5 onder het setpoint
+    assert ri.advise("expanded", fitted, 12.0, 3.0, room=20.6, setpoint=21.0)[0] == ri.EXPANDED
+    assert ri.advise("expanded", fitted, 12.0, 3.0, room=20.5, setpoint=21.0)[0] == ri.ACTIVE
+    # vanuit Actief niet naar Uitgebreid als de kamer al onder het setpoint zit
+    assert ri.advise("active", fitted, 12.0, 3.0, room=20.7, setpoint=21.0)[0] == ri.ACTIVE
+    assert ri.advise("active", fitted, 12.0, 3.0, room=20.9, setpoint=21.0)[0] == ri.EXPANDED
+    assert ri.advise("active", fitted, 12.0, 3.0)[0] == ri.EXPANDED  # zonder kamerdata als vroeger
+
+
+async def test_back_to_active_after_three_hours(hass: HomeAssistant) -> None:
+    manager = RoomInfluence(hass, None)
+    manager.auto_enabled = True
+    now = dt_util.now()
+    with (
+        patch.object(vaillant_actuator, "async_set_room_influence", return_value=True) as setter,
+        patch.object(vaillant_actuator, "async_request_read", return_value=True),
+    ):
+        await manager._async_act(now, "active", "expanded", reliable=True, stove_now=False)
+        await manager._async_act(now + timedelta(hours=2), "expanded", "active", True, False)
+        assert setter.call_count == 1  # binnen 3 uur nog niet
+        await manager._async_act(now + timedelta(hours=3), "expanded", "active", True, False)
+        assert setter.call_count == 2
+        setter.assert_called_with(hass, "active")
+
+
+async def test_guard_switches_within_lock(hass: HomeAssistant) -> None:
+    """Situatie 25-12: 14:10 naar Uitgebreid, rond 23:00 kamer 20,5 bij setpoint 21."""
+    manager = RoomInfluence(hass, None)
+    manager.auto_enabled = True
+    t0 = dt_util.utcnow()
+    manager._last_switch = t0
+    hass.states.async_set("sensor.heating_ebusd_basv2_hc1roomtempmodulation", "expanded")
+    hass.states.async_set("climate.my_home_zone_wonen_circuit_0_climate", "heat", {"temperature": 21})
+    with (
+        patch.object(vaillant_actuator, "async_set_room_influence", return_value=True) as setter,
+        patch.object(vaillant_actuator, "async_request_read", return_value=True),
+    ):
+        hass.states.async_set("sensor.my_home_zone_wonen_circuit_0_current_temperature", "20.6")
+        await manager._async_guard(t0 + timedelta(hours=8))
+        setter.assert_not_called()
+        hass.states.async_set("sensor.my_home_zone_wonen_circuit_0_current_temperature", "20.5")
+        await manager._async_guard(t0 + timedelta(hours=9))
+        setter.assert_called_once_with(hass, "active")
+        await manager._async_guard(t0 + timedelta(hours=9, minutes=15))
+        assert setter.call_count == 1  # niet elk kwartier opnieuw
+    assert manager.data["laatst_gezet_reden"] == "kamerbewaking"
+
+
+async def test_guard_needs_auto_switch(hass: HomeAssistant) -> None:
+    manager = RoomInfluence(hass, None)
+    hass.states.async_set("sensor.heating_ebusd_basv2_hc1roomtempmodulation", "expanded")
+    hass.states.async_set("climate.my_home_zone_wonen_circuit_0_climate", "heat", {"temperature": 21})
+    hass.states.async_set("sensor.my_home_zone_wonen_circuit_0_current_temperature", "20.0")
+    with patch.object(vaillant_actuator, "async_set_room_influence") as setter:
+        await manager._async_guard(dt_util.utcnow())
+    setter.assert_not_called()
+
+
+def _room_q(
+    t: datetime, vrc: float, setting: str = "expanded", stove: float = 20.0, pv: float = 0.0
+) -> ri.Quarter:
+    return ri.Quarter(t, setting, 21.0, vrc, vrc, 10.0, 10.0, pv, stove)
+
+
+def test_anomalies_cold_and_warm_without_stove() -> None:
+    now = datetime(2026, 12, 26, 8, 0)
+    start = now - timedelta(hours=12)
+    qs = [_room_q(start + timedelta(minutes=15 * i), 21.0 - 0.02 * i) for i in range(48)]
+    found = ri.anomalies(qs, now)
+    assert [a["soort"] for a in found] == ["te_koud"]
+    assert found[0]["stand"] == "uitgebreid" and found[0]["kamer_c"] < 20.5
+    # te warm door de kachel telt niet
+    warm = [_room_q(start + timedelta(minutes=15 * i), 22.5, "active", stove=40.0) for i in range(48)]
+    assert ri.anomalies(warm, now) == []
+    warm = [_room_q(start + timedelta(minutes=15 * i), 22.5, "active") for i in range(48)]
+    assert [a["soort"] for a in ri.anomalies(warm, now)] == ["te_warm"]

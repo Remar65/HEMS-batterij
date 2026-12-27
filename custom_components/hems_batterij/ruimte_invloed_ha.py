@@ -4,7 +4,12 @@ Leest de kwartierregels van de meetlogger (zie meetlogger.py), laat ruimte_invlo
 daaruit leren en kijkt met de weersverwachting van de coördinator vooruit. Wijkt het
 advies af van de huidige stand, dan komt er één melding in Home Assistant. Staat de
 schakelaar "Ruimte-invloed automatisch" aan (standaard uit), dan zet HEMS de stand zelf,
-maar alleen met een betrouwbaar advies, hooguit eens per 12 uur en niet tijdens het stoken.
+maar alleen met een betrouwbaar advies en niet tijdens het stoken. Naar Uitgebreid hooguit eens
+per 12 uur, terug naar Actief al na 3 uur.
+
+Kamerbewaking (Marco 27-12-2026): zakt de VRC op Uitgebreid een halve graad onder het setpoint,
+dan zet HEMS (schakelaar aan) meteen Actief, ook binnen de wachttijd. Dat controleert hij elk
+kwartier. Afwijkingen van de afgelopen 24 uur (kamer te koud of te warm) meldt hij zelf.
 
 Kachelregel (wens Marco 19-12-2026): gaat de houtkachel aan, dan zet HEMS (met de schakelaar
 aan) de VRC meteen op Actief. Op Uitgebreid slaat de warmtepomp anders uit zodra de woonkamer
@@ -46,8 +51,11 @@ STOVE_HISTORY = timedelta(hours=6)
 LEARN_DAYS = 45
 LOOKAHEAD_HOURS = 12
 WEATHER_ENTITY = "weather.forecast_thuis"
-MIN_SWITCH_INTERVAL = timedelta(hours=12)
+ROOM_ENTITY = "sensor.my_home_zone_wonen_circuit_0_current_temperature"
+SETPOINT_ENTITY = "climate.my_home_zone_wonen_circuit_0_climate"
 NOTIFICATION_ID = "hems_ruimte_invloed"
+ANOMALY_NOTIFICATION_ID = "hems_verwarming_afwijking"
+GUARD_RETRY = timedelta(minutes=30)
 START_DELAY_SECONDS = 180
 COLUMNS = [
     "ruimte_invloed",
@@ -76,11 +84,16 @@ class RoomInfluence:
         self._stove_values: deque[tuple[datetime, float]] = deque()
         self._stove_seen: datetime | None = None  # laatste moment dat de kachel brandde
         self._stove_switch: datetime | None = None
+        self._guard_switch: datetime | None = None
+        self._anomaly_keys: set[str] = set()
         self._unsubs: list[Callable[[], None]] = []
 
     async def async_start(self) -> None:
         self._unsubs.append(async_track_time_change(self.hass, self._async_refresh, minute=2, second=40))
         self._unsubs.append(async_track_time_change(self.hass, self.async_update, minute=10, second=10))
+        self._unsubs.append(
+            async_track_time_change(self.hass, self._async_guard, minute=(25, 40, 55), second=20)
+        )
         self._unsubs.append(
             async_track_state_change_event(self.hass, [STOVE_ENTITY], self._async_stove_changed)
         )
@@ -103,6 +116,60 @@ class RoomInfluence:
     def current_setting(self) -> str | None:
         state = self.hass.states.get(SETTING_ENTITY)
         return state.state if state is not None and state.state in ri.SETTINGS else None
+
+    def room_now(self) -> tuple[float | None, float | None]:
+        """(kamertemperatuur VRC, setpoint) zoals Home Assistant ze nu kent."""
+        room = self.hass.states.get(ROOM_ENTITY)
+        climate = self.hass.states.get(SETPOINT_ENTITY)
+        return (
+            ri._num(room.state) if room is not None else None,
+            ri._num(climate.attributes.get("temperature")) if climate is not None else None,
+        )
+
+    async def _async_guard(self, now: datetime) -> None:
+        """Elk kwartier: op Uitgebreid en kamer te koud? Dan meteen Actief."""
+        room, setpoint = self.room_now()
+        current = self.current_setting()
+        if current != ri.EXPANDED or not ri.room_too_cold(room, setpoint):
+            return
+        self.data["kamerbewaking"] = {"kamer_c": room, "setpoint_c": setpoint, "actief": True}
+        await self._async_set_guard(dt_util.as_utc(now))
+
+    async def _async_set_guard(self, now: datetime) -> None:
+        if not self.auto_enabled:
+            return
+        if self._guard_switch is not None and now - self._guard_switch < GUARD_RETRY:
+            return  # net al gezet; ebusd meldt de nieuwe stand nog terug
+        try:
+            if await vaillant_actuator.async_set_room_influence(self.hass, ri.ACTIVE):
+                self._guard_switch = now
+                self._last_switch = now
+                await vaillant_actuator.async_request_read(self.hass)
+                self.data["laatst_gezet"] = now.isoformat()
+                self.data["laatst_gezet_reden"] = "kamerbewaking"
+                _LOGGER.info("Kamer onder setpoint op Uitgebreid: ruimte-invloed naar Actief")
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.warning("Ruimte-invloed naar Actief (kamerbewaking) mislukt: %s", err)
+
+    def _notify_anomalies(self, found: list[dict[str, Any]]) -> None:
+        """Eén melding per nieuwe afwijking (soort + begin)."""
+        new = [a for a in found if f"{a['soort']}|{a['vanaf']}" not in self._anomaly_keys]
+        if not new:
+            return
+        self._anomaly_keys.update(f"{a['soort']}|{a['vanaf']}" for a in new)
+        lines = []
+        for a in new:
+            wat = "te koud" if a["soort"] == "te_koud" else "te warm"
+            lines.append(
+                f"- Kamer {wat}: {a['uren']:g} uur sinds {a['vanaf'][11:16]} "
+                f"({a['kamer_c']:.1f} °C bij setpoint {a['setpoint_c']:g}, stand {a['stand']})."
+            )
+        persistent_notification.async_create(
+            self.hass,
+            "HEMS zag in de afgelopen 24 uur (zonder kachel of zon):\n" + "\n".join(lines),
+            title="Verwarming: afwijking",
+            notification_id=ANOMALY_NOTIFICATION_ID,
+        )
 
     def stove_burning(self, now: datetime, value: float) -> bool:
         """Kachel aan volgens de live sensorwaarde (zelfde regels als bij het leren)."""
@@ -191,8 +258,10 @@ class RoomInfluence:
         out = [(temps[h], winds.get(h)) for h in hours if h in temps]
         return out if len(out) >= LOOKAHEAD_HOURS // 2 else None
 
-    async def _forecast(self, now: datetime, wind_factor: float) -> dict[str, Any] | None:
-        """Gemiddelde temperatuur en wind bij het huis voor de komende uren."""
+    async def _forecast(
+        self, now: datetime, wind_factor: float, fitted: ri.Fit | None = None
+    ) -> dict[str, Any] | None:
+        """Temperatuur en wind bij het huis voor de komende uren: gemiddeld en de koudste 3 uur."""
         source = "met.no"
         hours = await self._async_metno_hours(now)
         if hours is None:
@@ -203,10 +272,15 @@ class RoomInfluence:
         t = [h[0] for h in hours]
         w = [h[1] for h in hours if h[1] is not None]
         wind_open = sum(w) / len(w) if w else 0.0
+        local = [(h[0], (h[1] if h[1] is not None else wind_open) * wind_factor) for h in hours]
+        wf, sf = (fitted.wind_factor, fitted.sun_factor) if fitted is not None else (0.0, 0.0)
+        worst_t, worst_w = ri.worst_window(local, wf, sf)
         return {
             "buiten_c": round(sum(t) / len(t), 1),
             "wind_kmh": round(wind_open * wind_factor, 1),
             "wind_weerbericht_kmh": round(wind_open, 1),
+            "koudste_3u_buiten_c": round(worst_t, 1),
+            "koudste_3u_wind_kmh": round(worst_w, 1),
             "bron": source,
         }
 
@@ -230,11 +304,22 @@ class RoomInfluence:
         blocks = ri.make_blocks(quarters, local)
         fitted = ri.fit(blocks)
         current = self.current_setting()
-        forecast = await self._forecast(now, wind_factor)
+        forecast = await self._forecast(now, wind_factor, fitted)
+        room, setpoint = self.room_now()
+        guard = current == ri.EXPANDED and ri.room_too_cold(room, setpoint)
         advice: str | None = None
         t_eff: float | None = None
         if forecast is not None:
-            advice, t_eff = ri.advise(current, fitted, forecast["buiten_c"], forecast["wind_kmh"])
+            advice, t_eff = ri.advise(
+                current,
+                fitted,
+                forecast["koudste_3u_buiten_c"],
+                forecast["koudste_3u_wind_kmh"],
+                room=room,
+                setpoint=setpoint,
+            )
+        elif guard:
+            advice = ri.ACTIVE
         self.advice = advice
         stove_now = bool(quarters) and ri.stove_flags(quarters[-25:])[-1]
         if stove_now:
@@ -251,7 +336,14 @@ class RoomInfluence:
         self.data["windfactor_huis"] = wind_factor
         self.data["windfactor_huis_kwartieren"] = wind_quarters
         self.data["ondergrens_windchill_c"] = ri.FLOOR_CHILL if fitted.floor else None
+        self.data["kamerbewaking"] = {"kamer_c": room, "setpoint_c": setpoint, "actief": guard}
+        found = ri.anomalies(quarters, local)
+        self.data["afwijkingen_24u"] = found
+        self._notify_anomalies(found)
         self.data["berekend"] = local.isoformat(timespec="minutes")
+        if guard and not stove_now:
+            await self._async_set_guard(dt_util.as_utc(now))
+            return
         await self._async_act(now, current, advice, fitted.reliable, stove_now)
 
     async def _async_act(
@@ -269,7 +361,11 @@ class RoomInfluence:
             self.auto_enabled
             and reliable
             and not stove_now
-            and (self._last_switch is None or now - self._last_switch >= MIN_SWITCH_INTERVAL)
+            and (
+                self._last_switch is None
+                or now - self._last_switch
+                >= (ri.SWITCH_TO_ACTIVE if advice == ri.ACTIVE else ri.SWITCH_TO_EXPANDED)
+            )
         ):
             try:
                 if await vaillant_actuator.async_set_room_influence(self.hass, advice):
@@ -289,7 +385,7 @@ class RoomInfluence:
             (
                 f"HEMS adviseert de ruimte-invloed van de VRC op **{name}** te zetten "
                 f"(nu {ri.NAMES.get(current, current)}). Gevoelstemperatuur komende "
-                f"{LOOKAHEAD_HOURS} uur: {self.data.get('gevoelstemperatuur_komend_c')} °C, "
+                f"{LOOKAHEAD_HOURS} uur (koudste 3 uur): {self.data.get('gevoelstemperatuur_komend_c')} °C, "
                 f"drempel {self.data.get('drempel_c')} °C. Basis: {reden}."
             ),
             title="Ruimte-invloed VRC",
