@@ -53,6 +53,9 @@ LOOKAHEAD_HOURS = 12
 WEATHER_ENTITY = "weather.forecast_thuis"
 ROOM_ENTITY = "sensor.my_home_zone_wonen_circuit_0_current_temperature"
 SETPOINT_ENTITY = "climate.my_home_zone_wonen_circuit_0_climate"
+# Terugval via ebusd (lokaal): MyVaillant is na een herstart of bij een cloudstoring soms weg.
+ROOM_ENTITY_EBUS = "sensor.heating_ebusd_basv2_z1roomtemp"
+SETPOINT_ENTITY_EBUS = "sensor.heating_ebusd_basv2_z1tempdesired"
 NOTIFICATION_ID = "hems_ruimte_invloed"
 ANOMALY_NOTIFICATION_ID = "hems_verwarming_afwijking"
 GUARD_RETRY = timedelta(minutes=30)
@@ -119,12 +122,19 @@ class RoomInfluence:
 
     def room_now(self) -> tuple[float | None, float | None]:
         """(kamertemperatuur VRC, setpoint) zoals Home Assistant ze nu kent."""
-        room = self.hass.states.get(ROOM_ENTITY)
+
+        def value(entity_id: str) -> float | None:
+            state = self.hass.states.get(entity_id)
+            return ri._num(state.state) if state is not None else None
+
         climate = self.hass.states.get(SETPOINT_ENTITY)
-        return (
-            ri._num(room.state) if room is not None else None,
-            ri._num(climate.attributes.get("temperature")) if climate is not None else None,
-        )
+        setpoint = ri._num(climate.attributes.get("temperature")) if climate is not None else None
+        room = value(ROOM_ENTITY)
+        if room is None and (ebus := value(ROOM_ENTITY_EBUS)) is not None:
+            room = round(ebus, 1)
+        if setpoint is None:
+            setpoint = value(SETPOINT_ENTITY_EBUS)
+        return room, setpoint
 
     async def _async_guard(self, now: datetime) -> None:
         """Elk kwartier: op Uitgebreid en kamer te koud? Dan meteen Actief."""

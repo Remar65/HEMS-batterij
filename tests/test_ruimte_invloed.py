@@ -431,3 +431,15 @@ def test_anomalies_cold_and_warm_without_stove() -> None:
     assert ri.anomalies(warm, now) == []
     warm = [_room_q(start + timedelta(minutes=15 * i), 22.5, "active") for i in range(48)]
     assert [a["soort"] for a in ri.anomalies(warm, now)] == ["te_warm"]
+
+
+def test_room_now_falls_back_to_ebusd(hass: HomeAssistant) -> None:
+    manager = RoomInfluence(hass, None)
+    hass.states.async_set("sensor.my_home_zone_wonen_circuit_0_current_temperature", "unavailable")
+    hass.states.async_set("climate.my_home_zone_wonen_circuit_0_climate", "unavailable")
+    hass.states.async_set("sensor.heating_ebusd_basv2_z1roomtemp", "20.4375")
+    hass.states.async_set("sensor.heating_ebusd_basv2_z1tempdesired", "21")
+    assert manager.room_now() == (20.4, 21.0)
+    hass.states.async_set("sensor.my_home_zone_wonen_circuit_0_current_temperature", "20.6")
+    hass.states.async_set("climate.my_home_zone_wonen_circuit_0_climate", "heat", {"temperature": 20.5})
+    assert manager.room_now() == (20.6, 20.5)
