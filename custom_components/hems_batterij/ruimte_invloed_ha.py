@@ -9,7 +9,9 @@ per 12 uur, terug naar Actief al na 3 uur.
 
 Kamerbewaking (Marco 27-12-2026): zakt de VRC op Uitgebreid een halve graad onder het setpoint,
 dan zet HEMS (schakelaar aan) meteen Actief, ook binnen de wachttijd. Dat controleert hij elk
-kwartier. Afwijkingen van de afgelopen 24 uur (kamer te koud of te warm) meldt hij zelf.
+kwartier. Afwijkingen van de afgelopen 24 uur (kamer te koud of te warm) houdt hij bij voor de
+wekelijkse terugblik, zonder melding. Een melding komt alleen bij een vermoedelijke storing van
+de warmtepomp (wp_bewaking.py).
 
 Kachelregel (wens Marco 19-12-2026): gaat de houtkachel aan, dan zet HEMS (met de schakelaar
 aan) de VRC meteen op Actief. Op Uitgebreid slaat de warmtepomp anders uit zodra de woonkamer
@@ -41,7 +43,7 @@ from homeassistant.helpers.event import (
 )
 from homeassistant.util import dt as dt_util
 
-from . import meetlogger, ruimte_invloed as ri, vaillant_actuator
+from . import meetlogger, ruimte_invloed as ri, vaillant_actuator, wp_bewaking
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -57,7 +59,7 @@ SETPOINT_ENTITY = "climate.my_home_zone_wonen_circuit_0_climate"
 ROOM_ENTITY_EBUS = "sensor.heating_ebusd_basv2_z1roomtemp"
 SETPOINT_ENTITY_EBUS = "sensor.heating_ebusd_basv2_z1tempdesired"
 NOTIFICATION_ID = "hems_ruimte_invloed"
-ANOMALY_NOTIFICATION_ID = "hems_verwarming_afwijking"
+FAULT_NOTIFICATION_ID = "hems_warmtepomp_storing"
 GUARD_RETRY = timedelta(minutes=30)
 START_DELAY_SECONDS = 180
 COLUMNS = [
@@ -72,6 +74,7 @@ COLUMNS = [
     "kachel_c",
     "wind_ws90_kmh",
     "ws90_vers",
+    *wp_bewaking.COLUMNS,
 ]
 
 
@@ -88,7 +91,7 @@ class RoomInfluence:
         self._stove_seen: datetime | None = None  # laatste moment dat de kachel brandde
         self._stove_switch: datetime | None = None
         self._guard_switch: datetime | None = None
-        self._anomaly_keys: set[str] = set()
+        self._fault_keys: set[str] = set()
         self._unsubs: list[Callable[[], None]] = []
 
     async def async_start(self) -> None:
@@ -161,24 +164,23 @@ class RoomInfluence:
         except Exception as err:  # noqa: BLE001
             _LOGGER.warning("Ruimte-invloed naar Actief (kamerbewaking) mislukt: %s", err)
 
-    def _notify_anomalies(self, found: list[dict[str, Any]]) -> None:
-        """Eén melding per nieuwe afwijking (soort + begin)."""
-        new = [a for a in found if f"{a['soort']}|{a['vanaf']}" not in self._anomaly_keys]
-        if not new:
+    def _notify_faults(self, found: list[dict[str, Any]]) -> None:
+        """Eén melding per nieuwe storing (soort + begin); weg als er geen storing meer is."""
+        if not found:
+            if self._fault_keys:
+                persistent_notification.async_dismiss(self.hass, FAULT_NOTIFICATION_ID)
+                self._fault_keys.clear()
             return
-        self._anomaly_keys.update(f"{a['soort']}|{a['vanaf']}" for a in new)
-        lines = []
-        for a in new:
-            wat = "te koud" if a["soort"] == "te_koud" else "te warm"
-            lines.append(
-                f"- Kamer {wat}: {a['uren']:g} uur sinds {a['vanaf'][11:16]} "
-                f"({a['kamer_c']:.1f} °C bij setpoint {a['setpoint_c']:g}, stand {a['stand']})."
-            )
+        keys = {f"{f['soort']}|{f['sinds']}" for f in found}
+        if keys <= self._fault_keys:
+            return
+        self._fault_keys = keys
+        lines = [f"- Sinds {f['sinds'][11:16]} ({f['uren']:g} uur): {f['tekst']}." for f in found]
         persistent_notification.async_create(
             self.hass,
-            "HEMS zag in de afgelopen 24 uur (zonder kachel of zon):\n" + "\n".join(lines),
-            title="Verwarming: afwijking",
-            notification_id=ANOMALY_NOTIFICATION_ID,
+            "HEMS ziet een mogelijke storing:\n" + "\n".join(lines),
+            title="Warmtepomp: storing?",
+            notification_id=FAULT_NOTIFICATION_ID,
         )
 
     def stove_burning(self, now: datetime, value: float) -> bool:
@@ -268,6 +270,37 @@ class RoomInfluence:
         out = [(temps[h], winds.get(h)) for h in hours if h in temps]
         return out if len(out) >= LOOKAHEAD_HOURS // 2 else None
 
+    @staticmethod
+    def _wp_samples(raw: dict[str, Any], quarters: list[ri.Quarter]) -> list[wp_bewaking.Sample]:
+        """Laatste 4 uur meetregels voor de storingsbewaking."""
+        cols = {name: i for i, name in enumerate(raw["kolommen"])}
+        rows = raw["rijen"][-16:]
+        recent = quarters[-40:]  # met 6 uur aanloop voor de kachelherkenning
+        flags, after = ri.stove_masks(recent)
+        excused = {
+            q.t: stove or post or (q.pv_w is not None and q.pv_w >= ri.SUN_W)
+            for q, stove, post in zip(recent, flags, after, strict=True)
+        }
+        by_t = {q.t: q for q in recent}
+        out = []
+        for row in rows:
+            try:
+                t = datetime.fromisoformat(row[0])
+            except ValueError:
+                continue
+            q = by_t.get(t)
+            out.append(
+                wp_bewaking.Sample(
+                    t=t,
+                    demand_c=wp_bewaking._num(row[cols["aanvoer_gewenst_c"]]),
+                    wp_w=wp_bewaking._num(row[cols["wp_vermogen_w"]]),
+                    room=q.vrc if q else None,
+                    setpoint=q.setpoint if q else None,
+                    excused=excused.get(t, False),
+                )
+            )
+        return out
+
     async def _forecast(
         self, now: datetime, wind_factor: float, fitted: ri.Fit | None = None
     ) -> dict[str, Any] | None:
@@ -347,9 +380,10 @@ class RoomInfluence:
         self.data["windfactor_huis_kwartieren"] = wind_quarters
         self.data["ondergrens_windchill_c"] = ri.FLOOR_CHILL if fitted.floor else None
         self.data["kamerbewaking"] = {"kamer_c": room, "setpoint_c": setpoint, "actief": guard}
-        found = ri.anomalies(quarters, local)
-        self.data["afwijkingen_24u"] = found
-        self._notify_anomalies(found)
+        self.data["afwijkingen_24u"] = ri.anomalies(quarters, local)
+        found = wp_bewaking.faults(self._wp_samples(raw, quarters), local)
+        self.data["storingen"] = found
+        self._notify_faults(found)
         self.data["berekend"] = local.isoformat(timespec="minutes")
         if guard and not stove_now:
             await self._async_set_guard(dt_util.as_utc(now))

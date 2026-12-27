@@ -4,6 +4,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
+from homeassistant.components import persistent_notification
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
 import pytest
@@ -443,3 +444,17 @@ def test_room_now_falls_back_to_ebusd(hass: HomeAssistant) -> None:
     hass.states.async_set("sensor.my_home_zone_wonen_circuit_0_current_temperature", "20.6")
     hass.states.async_set("climate.my_home_zone_wonen_circuit_0_climate", "heat", {"temperature": 20.5})
     assert manager.room_now() == (20.6, 20.5)
+
+
+async def test_fault_notification_once_and_dismissed(hass: HomeAssistant) -> None:
+    manager = RoomInfluence(hass, None)
+    fault = [{"soort": "gaat_niet_aan", "sinds": "2026-12-27T06:00", "uren": 1.5, "tekst": "x"}]
+    with (
+        patch.object(persistent_notification, "async_create") as create,
+        patch.object(persistent_notification, "async_dismiss") as dismiss,
+    ):
+        manager._notify_faults(fault)
+        manager._notify_faults(fault)
+        assert create.call_count == 1
+        manager._notify_faults([])
+        dismiss.assert_called_once()
