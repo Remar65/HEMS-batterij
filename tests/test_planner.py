@@ -8,10 +8,12 @@ from custom_components.hems_batterij.planner import (
     MODE_SELF_CONSUMPTION,
     MODE_SELL,
     BatteryModel,
+    Plan,
     PlanSlot,
     PlanStep,
     Priorities,
     _classify,
+    _top_up,
     break_even_spread,
     make_plan,
 )
@@ -212,3 +214,66 @@ def test_tiny_grid_orders_are_not_worth_a_fixed_command():
     real_sell = _step(0.4)
     _classify(real_sell, slot, BATTERY)
     assert real_sell.mode == MODE_SELL
+
+
+ONE = BatteryModel(
+    capacity_kwh=5.12,
+    soc_min_kwh=0.61,
+    soc_max_kwh=5.12,
+    max_charge_kw=2.5,
+    max_discharge_kw=2.5,
+    roundtrip_efficiency=0.81,
+    wear_eur_per_kwh=0.02,
+)
+
+
+def _tstep(i, mode, soc_start, soc_end, ac):
+    return PlanStep(
+        start=T0 + i * Q, end=T0 + (i + 1) * Q, buy=0.15, sell=0.15, pv_kwh=0.0, load_kwh=0.1,
+        soc_start_kwh=soc_start, soc_end_kwh=soc_end, battery_ac_kwh=ac, grid_kwh=0.1 - ac,
+        cost_eur=0.0, baseline_cost_eur=0.0, mode=mode,
+        fixed_w=ac * 4000 if mode == MODE_GRID_CHARGE else None,
+    )
+
+
+def test_grid_charge_above_95_percent_tops_up_to_full():
+    plan = Plan(created=T0)
+    plan.steps = [
+        _tstep(0, MODE_GRID_CHARGE, 4.42, 4.72, -0.33),
+        _tstep(1, MODE_GRID_CHARGE, 4.72, 5.02, -0.33),
+        _tstep(2, MODE_HOLD, 5.02, 5.02, 0.0),
+        _tstep(3, MODE_SELF_CONSUMPTION, 5.02, 4.80, 0.2),
+    ]
+    _top_up(plan, slots([0.15] * 4), ONE)
+    last = plan.steps[1]
+    assert last.soc_end_kwh == pytest.approx(5.12)
+    assert last.topped_up and not plan.steps[0].topped_up
+    assert last.fixed_w < -1320  # meer laadvermogen dan de oorspronkelijke 1320 W
+    assert plan.steps[2].soc_start_kwh == pytest.approx(5.12)
+    assert plan.steps[3].soc_end_kwh == pytest.approx(4.90)
+
+
+def test_grid_charge_below_95_percent_is_left_alone():
+    plan = Plan(created=T0)
+    plan.steps = [_tstep(0, MODE_GRID_CHARGE, 4.0, 4.5, -0.55), _tstep(1, MODE_HOLD, 4.5, 4.5, 0.0)]
+    _top_up(plan, slots([0.15] * 2), ONE)
+    assert plan.steps[0].soc_end_kwh == pytest.approx(4.5)
+    assert not plan.steps[0].topped_up
+
+
+def test_top_up_spills_into_next_quarter_only_if_price_at_most_double():
+    def plan_with(next_price):
+        plan = Plan(created=T0)
+        plan.steps = [_tstep(0, MODE_GRID_CHARGE, 4.40, 4.90, -0.55), _tstep(1, MODE_HOLD, 4.90, 4.90, 0.0)]
+        plan.steps[1].buy = next_price
+        sl = slots([0.15, next_price])
+        _top_up(plan, sl, ONE)
+        return plan
+
+    ok = plan_with(0.29)  # < 2x 0,15
+    assert ok.steps[0].soc_end_kwh == pytest.approx(4.40 + 2.5 * 0.25 * 0.9)
+    assert ok.steps[1].mode == MODE_GRID_CHARGE and ok.steps[1].topped_up
+    assert ok.steps[1].soc_end_kwh == pytest.approx(5.12)
+    too_dear = plan_with(0.31)  # > 2x 0,15
+    assert too_dear.steps[1].mode == MODE_HOLD and not too_dear.steps[1].topped_up
+    assert too_dear.steps[1].soc_end_kwh < 5.12
