@@ -49,6 +49,11 @@ _TOLERANCE_KWH = 0.03
 # Netladen of verkopen kleiner dan dit per kwartier levert niets op (afrondingsrest van de
 # planner) en ziet er alleen onlogisch uit; dan geldt gewoon vasthouden of zelfverbruik.
 _MIN_GRID_ORDER_KWH = 0.1
+# Netladen dat eindigt boven deze vulgraad (deel van soc_max) laadt door tot vol: de laatste
+# procenten kosten bijna niets en een volle batterij helpt het BMS bij het balanceren (Marco 29-12).
+_TOP_UP_FRACTION = 0.95
+# ... maar een extra kwartier alleen als de prijs daar hooguit zoveel keer de laadprijs is.
+_TOP_UP_PRICE_FACTOR = 2.0
 # Vanaf zoveel verwacht zon-overschot (kWh, rest van de dag) telt verkopen als ruimte maken.
 _SOLAR_AHEAD_KWH = 0.5
 
@@ -113,6 +118,7 @@ class PlanStep:
     max_discharge_w: float = 0.0
     reason: str = ""
     forecast: bool = False
+    topped_up: bool = False  # netladen doorgezet tot vol (zie _top_up)
 
     def as_dict(self) -> dict:
         data = {
@@ -316,8 +322,69 @@ def make_plan(
         plan.steps.append(step)
         k = j
 
+    _top_up(plan, slots, battery)
     _explain(plan, battery, prio)
     return plan
+
+
+def _top_up(plan: Plan, slots: list[PlanSlot], battery: BatteryModel) -> None:
+    """Laat een netlaadblok dat al boven 95% eindigt doorladen tot vol.
+
+    De planner rekent in stappen van 0,05 kWh en ziet in de laatste procenten vaak geen
+    voordeel. Die kosten echter bijna niets, en vol laden helpt bij het balanceren van de
+    cellen. Past de rest niet meer in het laatste laadkwartier, dan mag het volgende
+    kwartier erbij, maar alleen als de prijs daar hooguit 2x de laadprijs is (Marco 29-12).
+    De extra energie blijft in de latere stappen staan (begrensd op vol); bij de volgende
+    herplanning rekent de planner gewoon met de echte laadtoestand.
+    """
+    steps = plan.steps
+    hi = battery.soc_max_kwh
+    if hi <= 0:
+        return
+    eta_c = battery.charge_efficiency
+    idx = 0
+    while idx < len(steps):
+        step = steps[idx]
+        last_of_block = idx + 1 >= len(steps) or steps[idx + 1].mode != MODE_GRID_CHARGE
+        if (
+            step.mode != MODE_GRID_CHARGE
+            or not last_of_block
+            or step.soc_end_kwh < _TOP_UP_FRACTION * hi
+            or step.soc_end_kwh >= hi - 1e-6
+        ):
+            idx += 1
+            continue
+        charge_price = step.buy
+        extra_total = 0.0
+        j = idx
+        while j < len(steps) and steps[j].soc_end_kwh + extra_total < hi - 1e-6:
+            cur = steps[j]
+            if j > idx and cur.buy > _TOP_UP_PRICE_FACTOR * charge_price:
+                break
+            slot = slots[j]
+            planned_up = max(0.0, cur.soc_end_kwh - cur.soc_start_kwh)
+            room = battery.max_charge_kw * slot.hours * eta_c - planned_up
+            extra = min(hi - (cur.soc_end_kwh + extra_total), max(0.0, room))
+            if extra <= 1e-6:
+                break
+            extra_ac = extra / eta_c
+            cur.soc_start_kwh = min(hi, cur.soc_start_kwh + extra_total)
+            extra_total += extra
+            cur.soc_end_kwh = min(hi, cur.soc_end_kwh + extra_total)
+            cur.battery_ac_kwh -= extra_ac
+            cur.grid_kwh += extra_ac
+            cur.cost_eur += extra_ac * slot.buy
+            cur.mode = MODE_GRID_CHARGE
+            cur.fixed_w = cur.battery_ac_kwh / slot.hours * 1000.0
+            cur.max_charge_w = -cur.fixed_w
+            cur.topped_up = True
+            j += 1
+            if j > idx + 1:
+                break  # hooguit één kwartier erbij
+        for later in steps[j:]:
+            later.soc_start_kwh = min(hi, later.soc_start_kwh + extra_total)
+            later.soc_end_kwh = min(hi, later.soc_end_kwh + extra_total)
+        idx = max(j, idx + 1)
 
 
 def _classify(step: PlanStep, slot: PlanSlot, battery: BatteryModel) -> None:
@@ -381,6 +448,8 @@ def _explain(plan: Plan, battery: BatteryModel, prio: Priorities) -> None:
                 f"laden uit net à {step.buy * 100:.1f} ct; later tot {peak * 100:.1f} ct{tag} "
                 f"(verschil {spread * 100:.1f} ct, nodig {need * 100:.1f} ct)"
             )
+            if step.topped_up:
+                step.reason += "; doorladen tot vol (balanceren)"
         elif step.mode == MODE_SELL:
             step.reason = (
                 f"verkopen à {step.sell * 100:.1f} ct: hoger dan wat de opgeslagen kWh later nog oplevert"
