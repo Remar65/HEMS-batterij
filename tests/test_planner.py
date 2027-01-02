@@ -277,3 +277,31 @@ def test_top_up_spills_into_next_quarter_only_if_price_at_most_double():
     too_dear = plan_with(0.31)  # > 2x 0,15
     assert too_dear.steps[1].mode == MODE_HOLD and not too_dear.steps[1].topped_up
     assert too_dear.steps[1].soc_end_kwh < 5.12
+
+
+def _full_morning_case(pv_midday):
+    # 2-1-2027: batterijen vol, ochtendkwartier 24,75 ct, daarna 26-33 ct, na saldering
+    # levert terugleveren alleen de kale prijs op. Een klein zon-overschot rond de middag.
+    prices = [0.2475] + [0.27] * 15 + [0.33] * 16
+    sell = [p - 0.15 for p in prices]
+    pv = [0.0] * 12 + [pv_midday] * 4 + [0.0] * 16
+    return make_plan(
+        slots(prices, pv=pv, load=0.15, sell=sell),
+        BATTERY,
+        soc_now_kwh=BATTERY.soc_max_kwh,
+        created=T0,
+        priorities=Priorities(solar_first_eur_per_kwh=0.03),
+    )
+
+
+def test_no_room_made_for_small_solar_surplus():
+    # 4 x 0,1 kWh = 0,4 kWh overschot: te weinig om de volle batterij voor leeg te maken.
+    plan = _full_morning_case(0.25)
+    assert plan.steps[0].battery_ac_kwh <= 1e-9
+    assert plan.steps[11].soc_end_kwh == pytest.approx(BATTERY.soc_max_kwh)
+
+
+def test_room_still_made_for_real_solar_surplus():
+    # 4 x 0,45 kWh = 1,8 kWh overschot: dan loont ruimte maken nog steeds.
+    plan = _full_morning_case(0.6)
+    assert plan.steps[11].soc_end_kwh < BATTERY.soc_max_kwh - 0.5
