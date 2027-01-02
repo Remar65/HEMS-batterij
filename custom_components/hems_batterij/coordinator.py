@@ -89,6 +89,8 @@ from .const import (
     DEFAULTS,
     DOMAIN,
     FAST_LOOP_SECONDS,
+    FULL_RESET_KWH,
+    FULL_TOLERANCE_KWH,
     JEROEN_MCP_URL,
     OPEN_METEO_URL,
     PLAN_STEP_KWH,
@@ -96,6 +98,7 @@ from .const import (
     PRICE_FORECAST_TIMEOUT_SECONDS,
     PV_SOURCE_HELIOS,
     PV_SOURCE_SOLCAST,
+    REST_AFTER_FULL_HOURS,
     RS485_DISABLED,
     STALE_BATTERY_SECONDS,
     STALE_P1_SECONDS,
@@ -307,6 +310,7 @@ class HemsCoordinator(DataUpdateCoordinator[HemsData]):
         self._shadow_result: ControlResult | None = None
         self._shadow_previous_total: float | None = None
         self._hems_saving_total = 0.0
+        self._full_since: datetime | None = None  # sinds wanneer de batterijen vol zijn
         # Schakelaar "HEMS stuurt" (switch.py zet dit; standaard uit).
         self.control_enabled = False
         # Knop "Nu laden": vol laden tot dit percentage, los van het plan (standaard uit).
@@ -960,6 +964,7 @@ class HemsCoordinator(DataUpdateCoordinator[HemsData]):
         priorities = Priorities(
             solar_first_eur_per_kwh=float(self._conf(CONF_SOLAR_FIRST_CT)) / 100.0,
             trade_margin_eur_per_kwh=float(self._conf(CONF_TRADE_MARGIN_CT)) / 100.0,
+            rest_until=self._rest_until(soc_now, model.soc_max_kwh, now),
         )
         plan = await self.hass.async_add_executor_job(
             make_plan, slots, model, soc_now, now, PLAN_STEP_KWH, priorities
@@ -986,6 +991,18 @@ class HemsCoordinator(DataUpdateCoordinator[HemsData]):
             f"nieuw plan ({trigger}): {len(plan.steps)} kwartieren, verwachte besparing "
             f"€{saving:.2f}, zon: {self.data.pv_source}; nu: {first.reason if first else '-'}",
         )
+
+    def _rest_until(self, soc_now: float, soc_max: float, now: datetime) -> datetime | None:
+        """Tot wanneer de batterijen na vol laden stil moeten blijven (balanceren)."""
+        if soc_now >= soc_max - FULL_TOLERANCE_KWH:
+            if self._full_since is None:
+                self._full_since = now
+        elif soc_now < soc_max - FULL_RESET_KWH:
+            self._full_since = None
+        if self._full_since is None:
+            return None
+        until = self._full_since + timedelta(hours=REST_AFTER_FULL_HOURS)
+        return until if until > now else None
 
     def _hour_value(self, series: dict[datetime, float], moment: datetime) -> float | None:
         key = moment.astimezone(UTC).replace(minute=0, second=0, microsecond=0)

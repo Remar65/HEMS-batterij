@@ -200,6 +200,10 @@ FAST_LOOP_SECONDS = 5
 STALE_P1_SECONDS = 30
 STALE_BATTERY_SECONDS = 120
 PLAN_STEP_KWH = 0.1
+# Rust na vol (balanceren, Marco 2-1-2027): zo lang blijven de batterijen stil op 100%.
+REST_AFTER_FULL_HOURS = 3.0
+FULL_TOLERANCE_KWH = 0.1  # samen binnen 0,1 kWh van vol telt als vol
+FULL_RESET_KWH = 0.5  # pas weer 'niet vol' na zoveel zakken
 PRICE_FORECAST_MAX_AGE_HOURS = 36  # oudere voorspelling niet meer gebruiken
 PRICE_FORECAST_TIMEOUT_SECONDS = 20
 # Publieke MCP-server van jeroen.nl: gratis voor eigen domotica, max 60 aanroepen per uur

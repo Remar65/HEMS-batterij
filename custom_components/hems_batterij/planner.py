@@ -56,6 +56,11 @@ _TOP_UP_FRACTION = 0.95
 _TOP_UP_PRICE_FACTOR = 2.0
 # Vanaf zoveel verwacht zon-overschot (kWh, rest van de dag) telt verkopen als ruimte maken.
 _SOLAR_AHEAD_KWH = 0.5
+# Is het verwachte zon-overschot van een hele dag kleiner dan dit (kWh), dan rekent de planner
+# er niet mee: geen batterij leegmaken voor een paar procent zon die misschien niet komt. Een
+# volle batterij is dan meer waard (balanceren), en komt het overschot toch, dan slaat
+# zelfverbruik het gewoon op als er plek is (Marco 2-1-2027).
+_MIN_DAY_SURPLUS_KWH = 0.5
 
 
 @dataclass(frozen=True)
@@ -178,6 +183,13 @@ class Priorities:
 
     solar_first_eur_per_kwh: float = 0.10
     trade_margin_eur_per_kwh: float = 0.03
+    # Bovenin niet op de cent sturen: energie boven _TOP_UP_FRACTION ontladen moet minstens
+    # zoveel meer opleveren dan bewaren (Marco 2-1-2027).
+    top_margin_eur_per_kwh: float = 0.03
+    # Rust na vol: tot dit moment kost ontladen deze extra marge, zodat de batterij stil op
+    # 100% blijft om te balanceren en alleen een echt hoge prijs hem eerder laat ontladen.
+    rest_until: datetime | None = None
+    rest_margin_eur_per_kwh: float = 0.10
 
 
 def _priority_penalty(
@@ -197,6 +209,21 @@ def _priority_penalty(
         + battery_export * sell_weight
         + grid_charge * prio.trade_margin_eur_per_kwh
     )
+
+
+def _planning_net_loads(slots: list[PlanSlot], min_kwh: float = _MIN_DAY_SURPLUS_KWH) -> list[float]:
+    """Netto verbruik per slot voor de planning; een klein dag-overschot telt niet mee."""
+    surplus_per_day: dict = {}
+    for slot in slots:
+        day = slot.start.date()
+        surplus_per_day[day] = surplus_per_day.get(day, 0.0) + max(0.0, slot.pv_kwh - slot.load_kwh)
+    result = []
+    for slot in slots:
+        net_load = slot.load_kwh - slot.pv_kwh
+        if surplus_per_day[slot.start.date()] < min_kwh:
+            net_load = max(0.0, net_load)
+        result.append(net_load)
+    return result
 
 
 def _solar_ahead_today(slots: list[PlanSlot], min_kwh: float = _SOLAR_AHEAD_KWH) -> list[bool]:
@@ -250,6 +277,8 @@ def make_plan(
     n = len(slots)
     inf = float("inf")
     solar_ahead = _solar_ahead_today(slots)
+    planning_net_load = _planning_net_loads(slots)
+    top_band = _TOP_UP_FRACTION * hi
     # value[i][k] = minimale kosten vanaf slot i met laadtoestand levels[k]
     value_next = [-(lv - lo) * terminal_value for lv in levels]
     choices: list[list[int]] = [[0] * n_levels for _ in range(n)]
@@ -260,7 +289,8 @@ def make_plan(
         max_down = battery.max_discharge_kw * slot.hours / eta_d  # DC kWh eraf
         up_steps = int(max_up / level_step + 1e-9) if n_levels > 1 else 0
         down_steps = int(max_down / level_step + 1e-9) if n_levels > 1 else 0
-        net_load = slot.load_kwh - slot.pv_kwh
+        net_load = planning_net_load[i]
+        resting = prio.rest_until is not None and slot.start < prio.rest_until
         value_here = [inf] * n_levels
         choice_here = choices[i]
         for k in range(n_levels):
@@ -273,6 +303,9 @@ def make_plan(
                 else:
                     ac = -delta * eta_d
                     wear = -delta * battery.wear_eur_per_kwh
+                    wear += max(0.0, levels[k] - max(levels[j], top_band)) * prio.top_margin_eur_per_kwh
+                    if resting:
+                        wear += -delta * prio.rest_margin_eur_per_kwh
                 grid = net_load - ac
                 cost = (
                     _grid_cost(grid, slot)
@@ -454,6 +487,8 @@ def _explain(plan: Plan, battery: BatteryModel, prio: Priorities) -> None:
             step.reason = (
                 f"verkopen à {step.sell * 100:.1f} ct: hoger dan wat de opgeslagen kWh later nog oplevert"
             )
+        elif step.mode == MODE_HOLD and prio.rest_until is not None and step.start < prio.rest_until:
+            step.reason = f"rust na vol: stil op 100% om te balanceren (tot {prio.rest_until:%H:%M})"
         elif step.mode == MODE_HOLD:
             peak, tag = _peak_later(later, step.buy)
             step.reason = (
