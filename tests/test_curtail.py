@@ -22,7 +22,7 @@ def _bat(soc: float, power: float = 0.0, name: str = "m1") -> BatteryState:
     )
 
 
-def _run(ctl, t, *, sell=-0.03, p1=-800.0, pv=1500.0, bats=None, enabled=True):
+def _run(ctl, t, *, sell=-0.03, p1=-800.0, pv=1500.0, bats=None, enabled=True, boiler=False):
     return ctl.step(
         t,
         enabled=enabled,
@@ -31,7 +31,18 @@ def _run(ctl, t, *, sell=-0.03, p1=-800.0, pv=1500.0, bats=None, enabled=True):
         pv_w=pv,
         batteries=bats or [_bat(100), _bat(99.5)],
         max_w=2400,
+        loads_waiting=boiler,
     )
+
+
+def test_gives_the_boiler_a_chance_before_dimming():
+    ctl = CurtailController()
+    for i in range(0, 480, 5):
+        d = _run(ctl, T0 + timedelta(seconds=i), boiler=True)
+        assert not d.active and not d.send
+    assert "boiler" in ctl.reason
+    # Boiler nam het na 8 minuten nog niet op (zijn eigen voorwaarden): dan toch dimmen.
+    assert _run(ctl, T0 + timedelta(seconds=480), boiler=True).active
 
 
 def test_batteries_full_means_full_or_charging_at_max():

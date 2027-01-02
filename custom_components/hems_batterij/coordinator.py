@@ -37,6 +37,9 @@ from .const import (
     BATTERY_HEARTBEAT_PATTERNS,
     CONF_BATTERIES,
     CONF_CONTROLLED,
+    CONF_CURTAIL_BOILER_SWITCH,
+    CONF_CURTAIL_BOILER_TARGET,
+    CONF_CURTAIL_BOILER_TEMP,
     CONF_CURTAIL_DPEL_SWITCH,
     CONF_CURTAIL_MAX_W,
     CONF_CURTAIL_PV_POWER,
@@ -1383,11 +1386,23 @@ class HemsCoordinator(DataUpdateCoordinator[HemsData]):
             pv_w=abs(pv) if pv is not None else None,
             batteries=batteries,
             max_w=float(self._conf(CONF_CURTAIL_MAX_W)),
+            loads_waiting=self._boiler_can_take_surplus(),
         )
         if decision.active != was_active:
             self._add_log(now, "dimmen" if decision.active else "info", decision.reason)
         if decision.send:
             await self._async_send_curtail(decision.limit_w)
+
+    def _boiler_can_take_surplus(self) -> bool:
+        """Staat de boiler uit terwijl hij nog niet op temperatuur is?"""
+        switch = self._state(self._conf(CONF_CURTAIL_BOILER_SWITCH))
+        if switch is None or switch.state != "off":
+            return False
+        temp = _float_state(self._state(self._conf(CONF_CURTAIL_BOILER_TEMP)))
+        target = _float_state(self._state(self._conf(CONF_CURTAIL_BOILER_TARGET)))
+        if temp is None or target is None:
+            return False
+        return temp < target
 
     async def _async_send_curtail(self, limit_w: float | None, wait: bool = False) -> None:
         await self.pv_actuator.async_send(limit_w, wait=wait)

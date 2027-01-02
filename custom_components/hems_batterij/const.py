@@ -69,6 +69,10 @@ CONF_DHW_PLAN_CURRENT = "dhw_plan_current_block"
 CONF_CURTAIL_PV_POWER = "curtail_pv_power"
 CONF_CURTAIL_MAX_W = "curtail_max_w"
 CONF_CURTAIL_DPEL_SWITCH = "curtail_dpel_switch"
+# Boiler die PV-overschot opneemt (eigen HA-automation): eerst die kans geven, dan pas dimmen.
+CONF_CURTAIL_BOILER_SWITCH = "curtail_boiler_switch"
+CONF_CURTAIL_BOILER_TEMP = "curtail_boiler_temp"
+CONF_CURTAIL_BOILER_TARGET = "curtail_boiler_target"
 
 DEFAULTS = {
     CONF_P1_POWER: "sensor.p1_meter_power",
@@ -151,6 +155,9 @@ DEFAULTS = {
     CONF_CURTAIL_PV_POWER: "sensor.enphase_kwh_meter_productievermogen",
     CONF_CURTAIL_MAX_W: 2400.0,
     CONF_CURTAIL_DPEL_SWITCH: "switch.meterkast_envoy_122250012259_dpel",
+    CONF_CURTAIL_BOILER_SWITCH: "switch.energy_socket",
+    CONF_CURTAIL_BOILER_TEMP: "sensor.my_home_domestic_hot_water_0_tank_temperature",
+    CONF_CURTAIL_BOILER_TARGET: "sensor.boiler_max_temperatuur_doel",
 }
 
 # Entiteiten per Marstek (ESPHome LilyGo), afgeleid van het voorvoegsel, bijv. "marstek_m1".

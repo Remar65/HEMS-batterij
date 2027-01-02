@@ -27,6 +27,7 @@ class CurtailSettings:
     target_export_w: float = 50.0  # zoveel teruglevering laten staan tijdens dimmen
     start_export_w: float = 150.0  # pas beginnen boven deze teruglevering
     start_after_s: float = 60.0  # ... die zo lang aanhoudt
+    load_wait_s: float = 480.0  # kan de boiler het overschot nog opnemen: zo lang wachten
     full_margin_pct: float = 1.0  # binnen zoveel procent van de laadgrens telt als vol
     saturated_fraction: float = 0.9  # laden boven dit deel van het maximum telt als vol
     min_step_w: float = 50.0  # limiet pas aanpassen bij zoveel verschil
@@ -113,6 +114,7 @@ class CurtailController:
         pv_w: float | None,
         batteries: list[BatteryState],
         max_w: float,
+        loads_waiting: bool = False,
     ) -> CurtailDecision:
         s = self.settings
         if not enabled:
@@ -134,8 +136,13 @@ class CurtailController:
                 return CurtailDecision(False, None, False, self.reason)
             if self._export_since is None:
                 self._export_since = now
-            if (now - self._export_since).total_seconds() < s.start_after_s:
-                self.reason = "negatieve prijs, batterijen vol: teruglevering nog even aanzien"
+            wait_s = max(s.start_after_s, s.load_wait_s) if loads_waiting else s.start_after_s
+            if (now - self._export_since).total_seconds() < wait_s:
+                self.reason = (
+                    "negatieve prijs, batterijen vol: eerst de boiler het overschot laten opnemen"
+                    if loads_waiting
+                    else "negatieve prijs, batterijen vol: teruglevering nog even aanzien"
+                )
                 return CurtailDecision(False, None, False, self.reason)
             self.active = True
             self.limit_w = self._limit(pv_w, export_w, max_w)
