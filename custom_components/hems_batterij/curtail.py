@@ -35,6 +35,10 @@ class CurtailSettings:
     release_after_s: float = 300.0  # zo lang limiet op maximum: dimmen stoppen
     rounding_w: float = 10.0
     headroom_w: float = 300.0  # limiet hooguit zoveel boven de huidige opwek
+    # Omgekeerd vrijgeven: zolang een tweede dimmer (DS3) nog gedimd staat, Enphase niet verhogen,
+    # behalve als het huis te veel van het net moet halen of het te lang duurt.
+    hold_import_w: float = 300.0
+    hold_max_s: float = 900.0
 
 
 @dataclass(frozen=True)
@@ -70,6 +74,7 @@ class CurtailController:
         self._last_sent: datetime | None = None
         self._export_since: datetime | None = None
         self._at_max_since: datetime | None = None
+        self._hold_since: datetime | None = None
         self._binding = True
 
     def as_dict(self) -> dict:
@@ -87,6 +92,7 @@ class CurtailController:
         self.reason = reason
         self._export_since = None
         self._at_max_since = None
+        self._hold_since = None
         if was_active:
             self._last_sent = now
         return CurtailDecision(False, None, was_active, reason)
@@ -115,6 +121,7 @@ class CurtailController:
         batteries: list[BatteryState],
         max_w: float,
         loads_waiting: bool = False,
+        hold_raise: bool = False,
     ) -> CurtailDecision:
         s = self.settings
         if not enabled:
@@ -155,6 +162,15 @@ class CurtailController:
             return CurtailDecision(True, self.limit_w, True, self.reason)
 
         new = self._limit(pv_w, export_w, max_w)
+        if self.limit_w is not None and new > self.limit_w and hold_raise:
+            if self._hold_since is None:
+                self._hold_since = now
+            held_s = (now - self._hold_since).total_seconds()
+            if -export_w <= s.hold_import_w and held_s < s.hold_max_s:
+                self.reason = f"dimmen: limiet {self.limit_w:.0f} W vast, eerst de DS3 omhoog"
+                return CurtailDecision(True, self.limit_w, False, self.reason)
+        else:
+            self._hold_since = None
         if not self._binding:
             if self._at_max_since is None:
                 self._at_max_since = now

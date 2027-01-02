@@ -43,6 +43,7 @@ from .const import (
     CONF_CURTAIL_DPEL_SWITCH,
     CONF_CURTAIL_MAX_W,
     CONF_CURTAIL_PV_POWER,
+    CONF_CURTAIL_SECOND_LIMIT,
     CONF_DEFAULT_EFFICIENCY,
     CONF_DEFAULT_LOAD_W,
     CONF_DHW_PLAN,
@@ -1387,11 +1388,20 @@ class HemsCoordinator(DataUpdateCoordinator[HemsData]):
             batteries=batteries,
             max_w=float(self._conf(CONF_CURTAIL_MAX_W)),
             loads_waiting=self._boiler_can_take_surplus(),
+            hold_raise=self._second_dimmer_down(),
         )
         if decision.active != was_active:
             self._add_log(now, "dimmen" if decision.active else "info", decision.reason)
         if decision.send:
             await self._async_send_curtail(decision.limit_w)
+
+    def _second_dimmer_down(self) -> bool:
+        """Staat de DS3 (in %) nog gedimd? Onbekend of onbereikbaar telt als niet gedimd."""
+        entity = self._conf(CONF_CURTAIL_SECOND_LIMIT)
+        if not entity:
+            return False
+        value = _float_state(self._state(entity))
+        return value is not None and value < 99.0
 
     def _boiler_can_take_surplus(self) -> bool:
         """Staat de boiler uit terwijl hij nog niet op temperatuur is?"""

@@ -73,6 +73,8 @@ CONF_CURTAIL_DPEL_SWITCH = "curtail_dpel_switch"
 CONF_CURTAIL_BOILER_SWITCH = "curtail_boiler_switch"
 CONF_CURTAIL_BOILER_TEMP = "curtail_boiler_temp"
 CONF_CURTAIL_BOILER_TARGET = "curtail_boiler_target"
+# Tweede dimmer (APsystems DS3, eigen HA-automation, in %): Enphase pas verhogen als die weer vol open staat.
+CONF_CURTAIL_SECOND_LIMIT = "curtail_second_limit"
 
 DEFAULTS = {
     CONF_P1_POWER: "sensor.p1_meter_power",
@@ -158,6 +160,7 @@ DEFAULTS = {
     CONF_CURTAIL_BOILER_SWITCH: "switch.energy_socket",
     CONF_CURTAIL_BOILER_TEMP: "sensor.my_home_domestic_hot_water_0_tank_temperature",
     CONF_CURTAIL_BOILER_TARGET: "sensor.boiler_max_temperatuur_doel",
+    CONF_CURTAIL_SECOND_LIMIT: "number.apsystems_ecu_power_limit",
 }
 
 # Entiteiten per Marstek (ESPHome LilyGo), afgeleid van het voorvoegsel, bijv. "marstek_m1".
