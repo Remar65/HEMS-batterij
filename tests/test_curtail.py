@@ -22,7 +22,7 @@ def _bat(soc: float, power: float = 0.0, name: str = "m1") -> BatteryState:
     )
 
 
-def _run(ctl, t, *, sell=-0.03, p1=-800.0, pv=1500.0, bats=None, enabled=True, boiler=False):
+def _run(ctl, t, *, sell=-0.03, p1=-800.0, pv=1500.0, bats=None, enabled=True, boiler=False, hold=False):
     return ctl.step(
         t,
         enabled=enabled,
@@ -32,7 +32,35 @@ def _run(ctl, t, *, sell=-0.03, p1=-800.0, pv=1500.0, bats=None, enabled=True, b
         batteries=bats or [_bat(100), _bat(99.5)],
         max_w=2400,
         loads_waiting=boiler,
+        hold_raise=hold,
     )
+
+
+def test_raises_enphase_only_after_ds3_is_back_up():
+    ctl = CurtailController()
+    _run(ctl, T0)
+    d = _run(ctl, T0 + timedelta(seconds=60))
+    assert d.active and d.limit_w == 750
+    # Huis gaat meer verbruiken: 200 W afname. DS3 staat nog gedimd: Enphase blijft staan.
+    t = T0 + timedelta(seconds=120)
+    d = _run(ctl, t, p1=200.0, pv=750.0, hold=True)
+    assert d.limit_w == 750 and not d.send and "DS3" in ctl.reason
+    # DS3 weer open: Enphase mag omhoog.
+    d = _run(ctl, t + timedelta(seconds=30), p1=200.0, pv=750.0)
+    assert d.send and d.limit_w > 750
+
+
+def test_hold_gives_way_when_the_house_imports_too_much_or_too_long():
+    ctl = CurtailController()
+    _run(ctl, T0)
+    _run(ctl, T0 + timedelta(seconds=60))
+    t = T0 + timedelta(seconds=120)
+    assert _run(ctl, t, p1=500.0, pv=750.0, hold=True).send  # 500 W afname: niet wachten
+    ctl2 = CurtailController()
+    _run(ctl2, T0)
+    _run(ctl2, T0 + timedelta(seconds=60))
+    assert not _run(ctl2, t, p1=200.0, pv=750.0, hold=True).send
+    assert _run(ctl2, t + timedelta(seconds=900), p1=200.0, pv=750.0, hold=True).send  # na 15 min toch
 
 
 def test_gives_the_boiler_a_chance_before_dimming():
@@ -111,8 +139,13 @@ def test_stops_when_price_turns_positive_or_switch_goes_off():
     _run(ctl, T0)
     _run(ctl, T0 + timedelta(seconds=60))
     d = ctl.step(
-        T0 + timedelta(seconds=65), enabled=True, sell_now=-0.03, p1_w=None, pv_w=1000.0,
-        batteries=[], max_w=2400,
+        T0 + timedelta(seconds=65),
+        enabled=True,
+        sell_now=-0.03,
+        p1_w=None,
+        pv_w=1000.0,
+        batteries=[],
+        max_w=2400,
     )
     assert d.send and d.limit_w is None
 
