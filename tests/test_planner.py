@@ -229,9 +229,19 @@ ONE = BatteryModel(
 
 def _tstep(i, mode, soc_start, soc_end, ac):
     return PlanStep(
-        start=T0 + i * Q, end=T0 + (i + 1) * Q, buy=0.15, sell=0.15, pv_kwh=0.0, load_kwh=0.1,
-        soc_start_kwh=soc_start, soc_end_kwh=soc_end, battery_ac_kwh=ac, grid_kwh=0.1 - ac,
-        cost_eur=0.0, baseline_cost_eur=0.0, mode=mode,
+        start=T0 + i * Q,
+        end=T0 + (i + 1) * Q,
+        buy=0.15,
+        sell=0.15,
+        pv_kwh=0.0,
+        load_kwh=0.1,
+        soc_start_kwh=soc_start,
+        soc_end_kwh=soc_end,
+        battery_ac_kwh=ac,
+        grid_kwh=0.1 - ac,
+        cost_eur=0.0,
+        baseline_cost_eur=0.0,
+        mode=mode,
         fixed_w=ac * 4000 if mode == MODE_GRID_CHARGE else None,
     )
 
@@ -305,3 +315,33 @@ def test_room_still_made_for_real_solar_surplus():
     # 4 x 0,45 kWh = 1,8 kWh overschot: dan loont ruimte maken nog steeds.
     plan = _full_morning_case(0.6)
     assert plan.steps[11].soc_end_kwh < BATTERY.soc_max_kwh - 0.5
+
+
+def test_rest_after_full_holds_unless_price_really_high():
+    # Net vol geworden: de eerste 3 uur (12 kwartieren) blijft de batterij stil, ook al
+    # is het kwartier iets duurder dan de rest.
+    prices = [0.33] * 12 + [0.30] * 20
+    rest = T0 + 12 * Q
+    prio = Priorities(solar_first_eur_per_kwh=0.03, rest_until=rest)
+    plan = make_plan(
+        slots(prices, load=0.15), BATTERY, soc_now_kwh=BATTERY.soc_max_kwh, created=T0, priorities=prio
+    )
+    assert all(s.battery_ac_kwh <= 1e-9 for s in plan.steps[:12])
+    assert plan.steps[0].mode == MODE_HOLD
+    assert "rust na vol" in plan.steps[0].reason
+    # Een echt hoge prijs mag de rust wel onderbreken.
+    plan = make_plan(
+        slots([0.60] * 12 + [0.30] * 20, load=0.15),
+        BATTERY,
+        soc_now_kwh=BATTERY.soc_max_kwh,
+        created=T0,
+        priorities=prio,
+    )
+    assert plan.steps[0].battery_ac_kwh > 0
+
+
+def test_top_band_needs_margin_before_discharging():
+    # Vol, nu 31 ct en straks 30 ct: het verschil is te klein om bovenin te ontladen.
+    prices = [0.31] * 4 + [0.30] * 28
+    plan = make_plan(slots(prices, load=0.15), BATTERY, soc_now_kwh=BATTERY.soc_max_kwh, created=T0)
+    assert all(s.battery_ac_kwh <= 1e-9 for s in plan.steps[:4])

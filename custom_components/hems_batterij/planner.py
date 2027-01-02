@@ -183,6 +183,13 @@ class Priorities:
 
     solar_first_eur_per_kwh: float = 0.10
     trade_margin_eur_per_kwh: float = 0.03
+    # Bovenin niet op de cent sturen: energie boven _TOP_UP_FRACTION ontladen moet minstens
+    # zoveel meer opleveren dan bewaren (Marco 2-1-2027).
+    top_margin_eur_per_kwh: float = 0.03
+    # Rust na vol: tot dit moment kost ontladen deze extra marge, zodat de batterij stil op
+    # 100% blijft om te balanceren en alleen een echt hoge prijs hem eerder laat ontladen.
+    rest_until: datetime | None = None
+    rest_margin_eur_per_kwh: float = 0.10
 
 
 def _priority_penalty(
@@ -271,6 +278,7 @@ def make_plan(
     inf = float("inf")
     solar_ahead = _solar_ahead_today(slots)
     planning_net_load = _planning_net_loads(slots)
+    top_band = _TOP_UP_FRACTION * hi
     # value[i][k] = minimale kosten vanaf slot i met laadtoestand levels[k]
     value_next = [-(lv - lo) * terminal_value for lv in levels]
     choices: list[list[int]] = [[0] * n_levels for _ in range(n)]
@@ -282,6 +290,7 @@ def make_plan(
         up_steps = int(max_up / level_step + 1e-9) if n_levels > 1 else 0
         down_steps = int(max_down / level_step + 1e-9) if n_levels > 1 else 0
         net_load = planning_net_load[i]
+        resting = prio.rest_until is not None and slot.start < prio.rest_until
         value_here = [inf] * n_levels
         choice_here = choices[i]
         for k in range(n_levels):
@@ -294,6 +303,9 @@ def make_plan(
                 else:
                     ac = -delta * eta_d
                     wear = -delta * battery.wear_eur_per_kwh
+                    wear += max(0.0, levels[k] - max(levels[j], top_band)) * prio.top_margin_eur_per_kwh
+                    if resting:
+                        wear += -delta * prio.rest_margin_eur_per_kwh
                 grid = net_load - ac
                 cost = (
                     _grid_cost(grid, slot)
@@ -475,6 +487,8 @@ def _explain(plan: Plan, battery: BatteryModel, prio: Priorities) -> None:
             step.reason = (
                 f"verkopen à {step.sell * 100:.1f} ct: hoger dan wat de opgeslagen kWh later nog oplevert"
             )
+        elif step.mode == MODE_HOLD and prio.rest_until is not None and step.start < prio.rest_until:
+            step.reason = f"rust na vol: stil op 100% om te balanceren (tot {prio.rest_until:%H:%M})"
         elif step.mode == MODE_HOLD:
             peak, tag = _peak_later(later, step.buy)
             step.reason = (
