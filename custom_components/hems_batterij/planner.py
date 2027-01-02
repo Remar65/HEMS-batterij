@@ -95,6 +95,8 @@ class PlanSlot:
     pv_kwh: float
     load_kwh: float
     forecast: bool = False  # prijs is een (gedempte) voorspelling, nog niet door Zonneplan bekend
+    # Zoveel zon-overschot kan HEMS in dit kwartier wegdimmen (Enphase) als terugleveren geld kost.
+    curtail_kwh: float = 0.0
 
     @property
     def hours(self) -> float:
@@ -242,7 +244,15 @@ def _solar_ahead_today(slots: list[PlanSlot], min_kwh: float = _SOLAR_AHEAD_KWH)
 
 
 def _grid_cost(grid_kwh: float, slot: PlanSlot) -> float:
-    return grid_kwh * slot.buy if grid_kwh >= 0 else grid_kwh * slot.sell
+    if grid_kwh >= 0:
+        return grid_kwh * slot.buy
+    if slot.sell < 0 and slot.curtail_kwh > 0:
+        # Terugleveren kost geld, maar zon-overschot dat gedimd kan worden hoeft niet het net
+        # op: dat deel kost niets (en levert niets op).
+        surplus = max(0.0, slot.pv_kwh - slot.load_kwh)
+        avoidable = min(-grid_kwh, surplus, slot.curtail_kwh)
+        return (grid_kwh + avoidable) * slot.sell
+    return grid_kwh * slot.sell
 
 
 def make_plan(

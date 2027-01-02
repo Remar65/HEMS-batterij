@@ -65,6 +65,14 @@ CONF_HEAT_PLAN_CLIMATE = "heat_plan_climate"
 CONF_HEAT_PLAN_WIND = "heat_plan_wind_factor"
 CONF_DHW_PLAN = "dhw_plan"
 CONF_DHW_PLAN_CURRENT = "dhw_plan_current_block"
+# Zonnepanelen dimmen (Enphase, via de Envoy-installateursintegratie) als terugleveren geld kost.
+CONF_CURTAIL_PV_POWER = "curtail_pv_power"
+CONF_CURTAIL_MAX_W = "curtail_max_w"
+CONF_CURTAIL_DPEL_SWITCH = "curtail_dpel_switch"
+# Boiler die PV-overschot opneemt (eigen HA-automation): eerst die kans geven, dan pas dimmen.
+CONF_CURTAIL_BOILER_SWITCH = "curtail_boiler_switch"
+CONF_CURTAIL_BOILER_TEMP = "curtail_boiler_temp"
+CONF_CURTAIL_BOILER_TARGET = "curtail_boiler_target"
 
 DEFAULTS = {
     CONF_P1_POWER: "sensor.p1_meter_power",
@@ -142,6 +150,14 @@ DEFAULTS = {
     # Batterijen die HEMS zelf aanstuurt (leeg = alleen meekijken). Marco, 17 okt 2026:
     # bijvoorbeeld eerst alleen de M2.
     CONF_CONTROLLED: [],
+    # Dimmen (Marco, 2 jan 2027): alleen de Enphase-groep (8x IQ7+, ~2,4 kW AC) is te dimmen.
+    # De HomeWizard-meter van die groep is de maat; de Envoy-CT's kloppen niet goed.
+    CONF_CURTAIL_PV_POWER: "sensor.enphase_kwh_meter_productievermogen",
+    CONF_CURTAIL_MAX_W: 2400.0,
+    CONF_CURTAIL_DPEL_SWITCH: "switch.meterkast_envoy_122250012259_dpel",
+    CONF_CURTAIL_BOILER_SWITCH: "switch.energy_socket",
+    CONF_CURTAIL_BOILER_TEMP: "sensor.my_home_domestic_hot_water_0_tank_temperature",
+    CONF_CURTAIL_BOILER_TARGET: "sensor.boiler_max_temperatuur_doel",
 }
 
 # Entiteiten per Marstek (ESPHome LilyGo), afgeleid van het voorvoegsel, bijv. "marstek_m1".
