@@ -26,7 +26,11 @@ async def async_setup_entry(
     hass: HomeAssistant, entry: HemsConfigEntry, async_add_entities: AddEntitiesCallback
 ) -> None:
     coordinator = entry.runtime_data
-    entities: list[SwitchEntity] = [HemsControlSwitch(coordinator), HemsForceChargeSwitch(coordinator)]
+    entities: list[SwitchEntity] = [
+        HemsControlSwitch(coordinator),
+        HemsForceChargeSwitch(coordinator),
+        HemsCurtailSwitch(coordinator),
+    ]
     if getattr(coordinator, "room_influence", None) is not None:
         entities.append(HemsRoomInfluenceAutoSwitch(coordinator))
     async_add_entities(entities)
@@ -133,4 +137,44 @@ class HemsRoomInfluenceAutoSwitch(CoordinatorEntity[HemsCoordinator], SwitchEnti
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         self.coordinator.room_influence.auto_enabled = False
+        self.async_write_ha_state()
+
+
+class HemsCurtailSwitch(CoordinatorEntity[HemsCoordinator], SwitchEntity, RestoreEntity):
+    """Schakelaar "Zonnepanelen dimmen": Enphase dimmen als terugleveren geld kost.
+
+    Alleen bij een negatieve terugleverprijs, als de batterijen vol zijn, en altijd met een
+    klein restje teruglevering zodat het huis gedekt blijft (zie curtail.py). Staat standaard
+    uit; de stand blijft bewaard over een herstart heen.
+    """
+
+    _attr_has_entity_name = True
+    _attr_translation_key = "pv_dimmen"
+    _attr_icon = "mdi:solar-power-variant-outline"
+
+    def __init__(self, coordinator: HemsCoordinator) -> None:
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{coordinator.entry.entry_id}_pv_dimmen"
+        self._attr_device_info = device_info(coordinator)
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        last = await self.async_get_last_state()
+        if last is not None and last.state == STATE_ON:
+            self.coordinator.curtail_enabled = True
+
+    @property
+    def is_on(self) -> bool:
+        return self.coordinator.curtail_enabled
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        return dict(self.coordinator.data.curtail) if self.coordinator.data else {}
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self.coordinator.async_set_curtail(True)
+        self.async_write_ha_state()
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self.coordinator.async_set_curtail(False)
         self.async_write_ha_state()

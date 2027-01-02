@@ -1,4 +1,5 @@
-"""Borging: alleen actuator.py (batterijen) en vaillant_actuator.py (ruimte-invloed) sturen.
+"""Borging: alleen actuator.py (batterijen), vaillant_actuator.py (ruimte-invloed) en
+pv_actuator.py (Enphase dimmen) sturen.
 
 Deze test faalt zodra er buiten actuator.py code bijkomt die services aanroept of
 states zet. Of er echt gestuurd wordt, hangt af van de opties en de schakelaar
@@ -9,7 +10,7 @@ from pathlib import Path
 import re
 
 PACKAGE = Path(__file__).parent.parent / "custom_components" / "hems_batterij"
-ALLOWED = {"actuator.py", "vaillant_actuator.py"}
+ALLOWED = {"actuator.py", "vaillant_actuator.py", "pv_actuator.py"}
 # Leesaanroepen die wel mogen: ze geven alleen data terug en sturen niets aan.
 READ_ONLY_CALLS = {"ruimte_invloed_ha.py": [r'"weather",\s*"get_forecasts"']}
 FORBIDDEN = [
@@ -70,3 +71,11 @@ def test_control_is_off_by_default():
     from custom_components.hems_batterij.const import CONF_CONTROLLED, DEFAULTS
 
     assert DEFAULTS[CONF_CONTROLLED] == []
+
+
+def test_pv_actuator_only_sets_or_clears_the_envoy_production_limit():
+    text = (PACKAGE / "pv_actuator.py").read_text(encoding="utf-8")
+    assert len(re.findall(r"async_call\(", text)) == 1
+    assert 'DOMAIN = "enphase_envoy"' in text
+    assert set(re.findall(r'service, data = "(\w+)"', text)) == {"enable_dpel", "disable_dpel"}
+    assert "states.async_set" not in text

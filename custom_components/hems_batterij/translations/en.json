@@ -145,6 +145,9 @@
       },
       "ruimte_invloed_automatisch": {
         "name": "Room influence automatic"
+      },
+      "pv_dimmen": {
+        "name": "Dim solar panels"
       }
     },
     "number": {

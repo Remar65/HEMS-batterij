@@ -37,6 +37,9 @@ from .const import (
     BATTERY_HEARTBEAT_PATTERNS,
     CONF_BATTERIES,
     CONF_CONTROLLED,
+    CONF_CURTAIL_DPEL_SWITCH,
+    CONF_CURTAIL_MAX_W,
+    CONF_CURTAIL_PV_POWER,
     CONF_DEFAULT_EFFICIENCY,
     CONF_DEFAULT_LOAD_W,
     CONF_DHW_PLAN,
@@ -116,6 +119,7 @@ from .controller import (
     dhw_exclusion_w,
     force_charge_target,
 )
+from .curtail import CurtailController
 from .forecast import (
     LoadProfile,
     PvPeriod,
@@ -152,6 +156,7 @@ from .price_forecast import (
     parse_jeroen,
 )
 from .prices import PriceSlot, parse_zonneplan_forecast, upcoming_slots
+from .pv_actuator import EnphaseDimActuator
 from .pv_correction import PvHourCorrection
 from .shadow import ShadowBattery
 from .shadow_zelfverbruik import self_consumption_step
@@ -169,6 +174,8 @@ SHADOW_MAX_RESTORE_SECONDS = 2 * 3600
 @dataclass
 class HemsData:
     """Alles wat de sensoren tonen."""
+
+    curtail: dict[str, Any] = field(default_factory=dict)
 
     result: ControlResult | None = None
     plan: Plan | None = None
@@ -321,6 +328,11 @@ class HemsCoordinator(DataUpdateCoordinator[HemsData]):
         self._control_was_active = False
         self._actuators: dict[str, MarstekActuator] = {}
         self._tick_lock = asyncio.Lock()
+        # Zonnepanelen dimmen als terugleveren geld kost (switch.py zet dit; standaard uit).
+        self.curtail_enabled = False
+        self.curtail = CurtailController()
+        self._curtail_left_on = False  # stond het dimmen aan toen HEMS stopte?
+        self.pv_actuator = EnphaseDimActuator(hass)
         self.data = HemsData()
 
     # ------------------------------------------------------------------ config
@@ -416,6 +428,7 @@ class HemsCoordinator(DataUpdateCoordinator[HemsData]):
         self._heat_seconds = float(heat.get("seconds") or 0.0)
         self.heat_learner = HeatLearner.from_dict(stored.get("heat_learning"))
         self._update_heat_learning()
+        self._curtail_left_on = bool(stored.get("curtail_active"))
 
         self._unsubs.append(
             async_track_time_interval(self.hass, self._async_fast_tick, timedelta(seconds=FAST_LOOP_SECONDS))
@@ -442,6 +455,12 @@ class HemsCoordinator(DataUpdateCoordinator[HemsData]):
         if self._control_was_active:
             # Bij afsluiten of herladen niets achterlaten dat doorloopt: batterijen stil.
             await self._async_stop_controlled(dt_util.now(), "HEMS-integratie stopt")
+        if self.curtail.active:
+            # Ook geen gedimde panelen achterlaten.
+            self.curtail.step(
+                dt_util.now(), enabled=False, sell_now=None, p1_w=None, pv_w=None, batteries=[], max_w=0.0
+            )
+            await self._async_send_curtail(None, wait=True)
         await self._store.async_save(self._storage_payload())
 
     async def _async_stop_controlled(self, now: datetime, reason: str) -> None:
@@ -463,6 +482,7 @@ class HemsCoordinator(DataUpdateCoordinator[HemsData]):
             "shadow_saving_total": self._shadow_saving_total,
             "hems_saving_total": self._hems_saving_total,
             "saved_at": dt_util.now().isoformat(),
+            "curtail_active": self.curtail.active,
             "prices": [
                 [p.start.isoformat(), p.end.isoformat(), p.buy, p.buy_ex_tax] for p in self._last_prices
             ],
@@ -960,6 +980,11 @@ class HemsCoordinator(DataUpdateCoordinator[HemsData]):
                 )
             )
         slots.extend(self._forecast_slots(prices, now, netting_end, feed_in_cost, pv_periods))
+        if self.curtail_enabled:
+            # Wat gedimd kan worden, hoeft bij een negatieve prijs niet tegen betaling het net op;
+            # dan hoeft HEMS daar ook niet vooraf goedkoop voor te verkopen.
+            max_kw = float(self._conf(CONF_CURTAIL_MAX_W)) / 1000.0
+            slots = [replace(slot, curtail_kwh=max_kw * slot.hours) for slot in slots]
         soc_now = sum(b.soc_kwh for b in batteries if b.soc_pct is not None)
         priorities = Priorities(
             solar_first_eur_per_kwh=float(self._conf(CONF_SOLAR_FIRST_CT)) / 100.0,
@@ -1281,6 +1306,8 @@ class HemsCoordinator(DataUpdateCoordinator[HemsData]):
             self._add_log(now, result.mode, result.reason, total_w=result.total_w)
             self._last_mode = result.mode
 
+        await self._curtail_tick(now, p1, batteries)
+
         model = self._battery_model(planned)
         data = self.data
         data.result = result
@@ -1315,7 +1342,55 @@ class HemsCoordinator(DataUpdateCoordinator[HemsData]):
         data.commands = commands
         data.control_errors = errors
         data.other_battery_w = others_w if active else None
+        data.curtail = self.curtail.as_dict() | {
+            "ingeschakeld": self.curtail_enabled,
+            "fout": self.pv_actuator.last_error,
+        }
         self.async_set_updated_data(data)
+
+    # ---------------------------------------------------------------- dimmen
+    def _sell_now(self, now: datetime) -> float | None:
+        """Wat terugleveren nu per kWh oplevert (negatief = het kost geld)."""
+        slot = next((p for p in self._last_prices if p.start <= now < p.end), None)
+        if slot is None:
+            return None
+        netting_end = self._netting_end() if self._conf(CONF_NETTING_ACTIVE) else now
+        if slot.start < netting_end:
+            return slot.buy
+        return slot.buy_ex_tax - float(self._conf(CONF_FEED_IN_COST_CT)) / 100.0
+
+    async def async_set_curtail(self, enabled: bool) -> None:
+        self.curtail_enabled = enabled
+        self._add_log(dt_util.now(), "info", f"Zonnepanelen dimmen {'aan' if enabled else 'uit'}gezet")
+        await self.async_replan("dimmen " + ("aan" if enabled else "uit"))
+
+    async def _curtail_tick(self, now: datetime, p1: float | None, batteries: list[BatteryState]) -> None:
+        if self._curtail_left_on and not self.curtail.active:
+            # HEMS stopte terwijl er gedimd werd (bijvoorbeeld een herstart): eerst opruimen.
+            self._curtail_left_on = False
+            dpel = self._state(self._conf(CONF_CURTAIL_DPEL_SWITCH))
+            if dpel is None or dpel.state != "off":
+                self._add_log(now, "info", "dimmen van vóór de herstart opgeheven")
+                await self._async_send_curtail(None)
+        pv_state = self._state(self._conf(CONF_CURTAIL_PV_POWER))
+        pv = _float_state(pv_state) if self._fresh(pv_state, STALE_P1_SECONDS * 4, now) else None
+        was_active = self.curtail.active
+        decision = self.curtail.step(
+            now,
+            enabled=self.curtail_enabled,
+            sell_now=self._sell_now(now),
+            p1_w=p1,
+            pv_w=abs(pv) if pv is not None else None,
+            batteries=batteries,
+            max_w=float(self._conf(CONF_CURTAIL_MAX_W)),
+        )
+        if decision.active != was_active:
+            self._add_log(now, "dimmen" if decision.active else "info", decision.reason)
+        if decision.send:
+            await self._async_send_curtail(decision.limit_w)
+
+    async def _async_send_curtail(self, limit_w: float | None, wait: bool = False) -> None:
+        await self.pv_actuator.async_send(limit_w, wait=wait)
 
     def _best_later_buy(self, now: datetime) -> float | None:
         """Hoogste prijs waarop het plan hierna nog wil ontladen (€/kWh)."""

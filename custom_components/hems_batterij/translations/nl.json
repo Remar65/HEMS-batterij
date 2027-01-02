@@ -145,6 +145,9 @@
       },
       "ruimte_invloed_automatisch": {
         "name": "Ruimte-invloed automatisch"
+      },
+      "pv_dimmen": {
+        "name": "Zonnepanelen dimmen"
       }
     },
     "number": {
